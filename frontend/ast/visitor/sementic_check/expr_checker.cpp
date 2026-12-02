@@ -785,6 +785,8 @@ namespace FE::AST
 
         node.attr.val.value.type  = func->retType ? func->retType : voidType;
         node.attr.val.isConstexpr = false;
+        if (isTensorType(node.attr.val.value.type)) node.tensorDims = func->retDims;
+        else node.tensorDims.clear();
         return ok;
     }
 

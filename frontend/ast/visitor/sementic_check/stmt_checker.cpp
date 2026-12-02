@@ -226,6 +226,21 @@ namespace FE::AST
 
             Type* actual = node.retExpr->attr.val.value.type;
             if (!checkReturnType(actual, expected, node)) ok = false;
+
+            // 记录函数返回张量的形状，供调用点做形状检查与独立缓冲区拷贝
+            if (isTensorType(actual) && curFunc)
+            {
+                const auto& dims = node.retExpr->tensorDims;
+                if (!dims.empty())
+                {
+                    if (curFunc->retDims.empty()) curFunc->retDims = dims;
+                    else if (curFunc->retDims != dims)
+                    {
+                        reportError(node, "inconsistent tensor shapes in return statements");
+                        ok = false;
+                    }
+                }
+            }
             return ok;
         }
 

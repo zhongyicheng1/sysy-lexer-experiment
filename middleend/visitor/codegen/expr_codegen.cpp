@@ -194,7 +194,20 @@ namespace ME
         else
         {
             insert(createCallInst(type, node.func->getName(), args, getNewRegId()));
-            if (tensorRet) tensorVals[&node] = getRegOperand(getMaxReg());
+            if (tensorRet)
+            {
+                Operand* raw = getRegOperand(getMaxReg());
+                if (!node.tensorDims.empty())
+                {
+                    // 立即把返回值拷贝到调用方的独立临时缓冲区：
+                    // 1) 避免被后续调用覆盖栈帧；2) 让两个返回张量的表达式互不影响
+                    auto     elem = convert(tensorElem(decl->retType));
+                    Operand* tmp  = newTensorTemp(node.tensorDims, elem);
+                    emitTensorCopy(tmp, false, raw, false, elem, node.tensorDims);
+                    tensorVals[&node] = tmp;
+                }
+                else tensorVals[&node] = raw;
+            }
         }
     }
 
