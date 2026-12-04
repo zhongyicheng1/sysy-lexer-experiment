@@ -48,20 +48,26 @@ namespace ME
             DataType::VOID, "llvm.memset.p0.i32", {DataType::PTR, DataType::I8, DataType::I32, DataType::I1}));
     }
 
+    // 生成全局变量声明：@name = global <类型> <初值>
     void ASTCodeGen::handleGlobalVarDecl(FE::AST::VarDeclStmt* decls, Module* m)
     {
-        // TODO(Lab 3-2): 生成全局变量声明 IR（支持标量与数组的初值）
         if (!decls->decl || !decls->decl->decls) return;
+
         for (auto* declarator : *decls->decl->decls)
         {
             auto* lvalue = static_cast<FE::AST::LeftValExpr*>(declarator->lval);
+
+            // 语义阶段已经把全局变量的类型、维度、展平初值存进 glbSymbols
             const auto& attr = glbSymbols.at(lvalue->entry);
-            const auto type = convert(attr.type);
+            const auto  type = convert(attr.type);  // 张量会取到元素类型
             const auto& name = lvalue->entry->getName();
+
+            // 数组/张量：带维度，交给 GlbVarDeclInst 打印成 [N x T] 的聚合初值
             if (!attr.arrayDims.empty())
                 m->globalVars.push_back(new GlbVarDeclInst(type, name, attr));
             else
             {
+                // 标量：从 initList 取第一个值；没有初值就交给打印器输出 zeroinitializer
                 Operand* initial = nullptr;
                 if (!attr.initList.empty())
                     initial = type == DataType::F32
@@ -72,18 +78,20 @@ namespace ME
         }
     }
 
+    // 模块级入口：注册库函数、生成全局变量、生成函数定义
     void ASTCodeGen::visit(FE::AST::Root& node, Module* m)
     {
-        // 示例：注册库函数
+        // 先声明 getint/putint/...，函数体里调用时才有签名可查
         libFuncRegister(m);
 
-        // TODO(Lab 3-2): 生成模块级 IR
-        // 处理顶层语句：全局变量声明、函数定义等
         if (!node.getStmts()) return;
+
         for (auto* stmt : *node.getStmts())
         {
+            // 全局变量：走专门的全局声明生成
             if (auto* global = dynamic_cast<FE::AST::VarDeclStmt*>(stmt))
                 handleGlobalVarDecl(global, m);
+            // 函数定义：进入 FuncDeclStmt::visit
             else if (stmt)
                 apply(*this, *stmt, m);
         }

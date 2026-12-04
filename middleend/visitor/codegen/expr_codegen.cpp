@@ -5,6 +5,7 @@ namespace ME
 {
     namespace
     {
+        // 取张量的元素类型；非张量原样返回
         FE::AST::Type* tensorElem(FE::AST::Type* t)
         {
             if (t && t->getTypeGroup() == FE::AST::TypeGroup::TENSOR)
@@ -13,17 +14,32 @@ namespace ME
         }
     }  // namespace
 
+    // 左值：算出地址（lval2ptr），需要值时再 load。
     void ASTCodeGen::visit(FE::AST::LeftValExpr& node, Module* m)
     {
-        size_t reg = name2reg.getReg(node.entry);
-        bool global = reg == static_cast<size_t>(-1);
+        // 先查局部符号表；查不到（-1）说明是全局变量
+        size_t reg    = name2reg.getReg(node.entry);
+        bool   global = reg == static_cast<size_t>(-1);
+
+        // 变量属性：类型、维度（全局从 glbSymbols 取）
         const auto& attr = global ? glbSymbols.at(node.entry) : reg2attr.at(reg);
+
+        // 基地址：全局符号 @g，或 alloca/形参寄存器
         Operand* ptr = global ? static_cast<Operand*>(getGlobalOperand(node.entry->getName()))
                               : static_cast<Operand*>(getRegOperand(reg));
+
+        // 指针形参（数组/张量）本身已指向元素，不需要 GEP 的前导 0
         bool parameter = !global && paramPtrTab.count(reg);
+
+        // 元素类型：int -> i32，float -> f32
         auto type = convert(attr.type);
+
         std::vector<Operand*> indices;
+
+        // 本地数组：alloca 得到的是“指向整个数组”的指针，先补 0 选择第 0 个元素
         if (!parameter && !attr.arrayDims.empty()) indices.push_back(getImmeI32Operand(0));
+
+        // 逐个下标：先算下标表达式，再统一转成 i32
         if (node.indices)
             for (auto* index : *node.indices)
             {
@@ -31,24 +47,38 @@ namespace ME
                 auto indexReg = castReg(convert(index->attr.val.value.type), DataType::I32, getMaxReg());
                 indices.push_back(getRegOperand(indexReg));
             }
+
+        // 结果类型：PTR 表示“部分下标/无下标”，否则是标量元素
         auto resultType = convert(node.attr.val.value.type);
+
+        // 结果应该是指针时再补一个 0：让 a[i] 指向 a[i][0]
         if (resultType == DataType::PTR && (!parameter || !indices.empty()))
             indices.push_back(getImmeI32Operand(0));
+
+        // 生成 GEP：type 由 attr.arrayDims 拼成 [d0 x [d1 x ... x T]]
         if (!indices.empty())
         {
             auto address = getNewRegId();
             insert(createGEP_I32Inst(type, ptr, attr.arrayDims, indices, address));
             ptr = getRegOperand(address);
         }
+
+        // 记下左值地址，赋值时 store 用
         lval2ptr[&node] = ptr;
-        bool tensorValue = node.attr.val.value.type &&
-                           node.attr.val.value.type->getTypeGroup() == FE::AST::TypeGroup::TENSOR;
+
+        // 整体张量：不 load，把元素首地址交给张量运算/拷贝
+        bool tensorValue =
+            node.attr.val.value.type && node.attr.val.value.type->getTypeGroup() == FE::AST::TypeGroup::TENSOR;
         if (tensorValue)
         {
             tensorVals[&node] = ptr;
             return;
         }
+
+        // 标量元素：load 出值
         if (resultType != DataType::PTR) insert(createLoadInst(type, ptr, getNewRegId()));
+
+        // 指针值但没有生成 GEP（指针形参、无下标）：生成指向首元素的 GEP
         else if (indices.empty())
             insert(createGEP_I32Inst(type, ptr, attr.arrayDims, {getImmeI32Operand(0)}, getNewRegId()));
     }
@@ -57,6 +87,7 @@ namespace ME
     {
         (void)m;
 
+        // 字面量：用一个 add/fadd 立即数指令“制造”一个寄存器
         size_t reg = getNewRegId();
         switch (node.literal.type->getBaseType())
         {
@@ -79,6 +110,7 @@ namespace ME
         }
     }
 
+    // 一元表达式：张量走逐元素，标量走框架的 handleUnaryCalc
     void ASTCodeGen::visit(FE::AST::UnaryExpr& node, Module* m)
     {
         if (isTensorNode(*node.expr))
@@ -89,33 +121,48 @@ namespace ME
         handleUnaryCalc(*node.expr, node.op, curBlock, m);
     }
 
+    // 标量赋值：算地址、算右值、类型转换、store，再 load 作为表达式结果
     void ASTCodeGen::handleAssign(FE::AST::LeftValExpr& lhs, FE::AST::ExprNode& rhs, Module* m)
     {
-        apply(*this, lhs, m);
+        apply(*this, lhs, m);                       // 左值：生成地址
         auto* address = lval2ptr.at(&lhs);
-        apply(*this, rhs, m);
-        auto type = convert(lhs.attr.val.value.type);
+
+        apply(*this, rhs, m);                       // 右值：生成值
+        auto type  = convert(lhs.attr.val.value.type);
         auto value = castReg(convert(rhs.attr.val.value.type), type, getMaxReg());
         insert(createStoreInst(type, value, address));
+
+        // 赋值表达式本身有值：再 load 回来
         insert(createLoadInst(type, address, getNewRegId()));
     }
 
+    // 短路求值：用一个临时 i1 槽保存结果，用分支决定是否求右侧
     size_t ASTCodeGen::logical(FE::AST::ExprNode& lhs, FE::AST::ExprNode& rhs, bool isAnd, Module* m)
     {
+        // 结果槽放在入口块
         auto slot = getNewRegId();
         curFunc->getBlock(0)->insertFront(createAllocaInst(DataType::I1, slot));
+
+        // 先算左侧并转 i1，存进结果槽
         apply(*this, lhs, m);
         auto test = castReg(convert(lhs.attr.val.value.type), DataType::I1, getMaxReg());
         insert(createStoreInst(DataType::I1, test, getRegOperand(slot)));
-        auto* next = createBlock();
-        auto* end = createBlock();
+
+        auto* next = createBlock();  // 需要继续算右侧
+        auto* end  = createBlock();  // 直接短路到结束
+
+        // &&：左侧真才继续；||：左侧假才继续
         insert(createBranchInst(test, isAnd ? next->blockId : end->blockId,
             isAnd ? end->blockId : next->blockId));
+
+        // 右侧块：算右侧，覆盖结果槽，再跳结束
         enterBlock(next);
         apply(*this, rhs, m);
         auto value = castReg(convert(rhs.attr.val.value.type), DataType::I1, getMaxReg());
         insert(createStoreInst(DataType::I1, value, getRegOperand(slot)));
         insert(createBranchInst(end->blockId));
+
+        // 汇合块：load 结果
         enterBlock(end);
         auto result = getNewRegId();
         insert(createLoadInst(DataType::I1, getRegOperand(slot), result));
@@ -134,12 +181,14 @@ namespace ME
         logical(lhs, rhs, false, m);
     }
 
+    // 二元表达式：按“赋值 / 张量 / 短路 / 普通算术”分派
     void ASTCodeGen::visit(FE::AST::BinaryExpr& node, Module* m)
     {
         using Op = FE::AST::Operator;
         bool lhsTensor = isTensorNode(*node.lhs);
         bool rhsTensor = isTensorNode(*node.rhs);
 
+        // 赋值：左侧是整体张量走张量拷贝，否则走标量 store
         if (node.op == Op::ASSIGN)
         {
             auto* lhs = dynamic_cast<FE::AST::LeftValExpr*>(node.lhs);
@@ -151,12 +200,16 @@ namespace ME
             else handleAssign(*lhs, *node.rhs, m);
             return;
         }
+
+        // 任一侧是张量：矩阵乘走 @，其余走逐元素
         if (lhsTensor || rhsTensor)
         {
             if (node.op == Op::MATMUL) handleTensorMatmul(node, *node.lhs, *node.rhs, m);
             else handleTensorBinary(node, *node.lhs, *node.rhs, m);
             return;
         }
+
+        // 普通标量：短路与/或单独处理，其余交给框架的 handleBinaryCalc
         switch (node.op)
         {
             case Op::AND: handleLogicalAnd(node, *node.lhs, *node.rhs, m); break;
@@ -165,17 +218,20 @@ namespace ME
         }
     }
 
+    // 函数调用：准备实参、发 call、处理返回值
     void ASTCodeGen::visit(FE::AST::CallExpr& node, Module* m)
     {
-        auto* decl = funcDecls.at(node.func);
+        auto* decl = funcDecls.at(node.func);  // 从签名表取函数
         CallInst::argList args;
+
         if (node.args)
             for (size_t i = 0; i < node.args->size(); ++i)
             {
-                auto* arg = (*node.args)[i];
+                auto* arg   = (*node.args)[i];
                 auto* param = (*decl->params)[i];
-                bool  tensorParam =
-                    param->type && param->type->getTypeGroup() == FE::AST::TypeGroup::TENSOR;
+
+                // 张量形参：直接把张量首地址当 ptr 传
+                bool tensorParam = param->type && param->type->getTypeGroup() == FE::AST::TypeGroup::TENSOR;
                 if (tensorParam)
                 {
                     apply(*this, *arg, m);
@@ -184,12 +240,17 @@ namespace ME
                     args.emplace_back(DataType::PTR, it->second);
                     continue;
                 }
+
+                // 数组形参（dims 非空）也退化为 ptr；标量按值传
                 auto type = param->dims && !param->dims->empty() ? DataType::PTR : convert(param->type);
                 apply(*this, *arg, m);
                 args.emplace_back(type, getRegOperand(castReg(convert(arg->attr.val.value.type), type, getMaxReg())));
             }
+
+        // 返回值类型：张量在 IR 层是 ptr
         bool tensorRet = decl->retType && decl->retType->getTypeGroup() == FE::AST::TypeGroup::TENSOR;
         auto type      = tensorRet ? DataType::PTR : convert(decl->retType);
+
         if (type == DataType::VOID) insert(createCallInst(type, node.func->getName(), args));
         else
         {
@@ -211,6 +272,7 @@ namespace ME
         }
     }
 
+    // 逗号表达式：顺序求值，结果取最后一个
     void ASTCodeGen::visit(FE::AST::CommaExpr& node, Module* m)
     {
         for (auto* expr : *node.exprs) apply(*this, *expr, m);
@@ -218,6 +280,7 @@ namespace ME
 
     // ===================== 张量代码生成 =====================
 
+    // 形状 -> 元素总数
     static size_t tensorSize(const std::vector<int>& shape)
     {
         size_t n = 1;
@@ -225,12 +288,14 @@ namespace ME
         return n;
     }
 
+    // 判断一个表达式节点的值是不是张量
     bool ASTCodeGen::isTensorNode(FE::AST::ExprNode& node)
     {
         return node.attr.val.value.type &&
                node.attr.val.value.type->getTypeGroup() == FE::AST::TypeGroup::TENSOR;
     }
 
+    // 在入口块分配一个形状为 shape 的临时张量，返回元素首地址
     Operand* ASTCodeGen::newTensorTemp(const std::vector<int>& shape, DataType elem)
     {
         size_t reg = getNewRegId();
@@ -238,27 +303,33 @@ namespace ME
         return getRegOperand(reg);
     }
 
+    // 取张量第 idx 个元素的地址：统一用 [0, idx] 平铺寻址
+    // （第一维 0 保证无论基地址是“数组指针”还是“元素指针”，都从首元素开始算）
     Operand* ASTCodeGen::tensorElemPtr(
         Operand* base, DataType elem, size_t total, size_t idxReg, bool parameter)
     {
-        (void)parameter;  // 基地址总是指向第 0 个元素，统一用 [0, idx] 寻址
+        (void)parameter;
         size_t res = getNewRegId();
         insert(createGEP_I32Inst(
             elem, base, {static_cast<int>(total)}, {getImmeI32Operand(0), getRegOperand(idxReg)}, res));
         return getRegOperand(res);
     }
 
+    // 生成一个运行时的计数循环：for (i = 0; i < count; i++) body(i)
+    // body 内部往当前块追加指令；嵌套调用即可生成多层循环
     void ASTCodeGen::emitCountedLoop(size_t count, const std::function<void(size_t)>& body)
     {
+        // 计数器放在入口块，初始化为 0
         size_t slot = getNewRegId();
         curFunc->getBlock(0)->insertFront(createAllocaInst(DataType::I32, slot));
         insert(createStoreInst(DataType::I32, getImmeI32Operand(0), getRegOperand(slot)));
 
-        auto* cond = createBlock();
+        auto* cond  = createBlock();
         auto* bodyB = createBlock();
-        auto* end = createBlock();
+        auto* end   = createBlock();
         insert(createBranchInst(cond->blockId));
 
+        // cond：load i，比较 i < count，真跳 body 假跳 end
         enterBlock(cond);
         size_t iReg = getNewRegId();
         insert(createLoadInst(DataType::I32, getRegOperand(slot), iReg));
@@ -266,6 +337,7 @@ namespace ME
         insert(createIcmpInst_ImmeRight(ICmpOp::SLT, iReg, static_cast<int>(count), cmp));
         insert(createBranchInst(cmp, bodyB->blockId, end->blockId));
 
+        // body：执行回调；若没终结，则 i++ 并跳回 cond
         enterBlock(bodyB);
         body(iReg);
         if (!terminated())
@@ -280,6 +352,7 @@ namespace ME
         enterBlock(end);
     }
 
+    // 张量整体拷贝：total 次 load + store
     void ASTCodeGen::emitTensorCopy(Operand* dst, bool dstParam, Operand* src, bool srcParam, DataType elem,
         const std::vector<int>& shape)
     {
@@ -293,6 +366,7 @@ namespace ME
         });
     }
 
+    // 张量整体赋值：算左值地址、算右值首地址、整体拷贝
     void ASTCodeGen::handleTensorAssign(FE::AST::LeftValExpr& lhs, FE::AST::ExprNode& rhs, Module* m)
     {
         apply(*this, lhs, m);
@@ -305,11 +379,12 @@ namespace ME
         emitTensorCopy(dst, false, src, false, elem, lhs.tensorDims);
     }
 
+    // 张量一元运算：+t 直接拷贝，-t 逐元素取负
     void ASTCodeGen::handleTensorUnary(FE::AST::UnaryExpr& node, FE::AST::ExprNode& operand, Module* m)
     {
         apply(*this, operand, m);
-        Operand* src  = tensorVals.at(&operand);
-        auto     elem = convert(tensorElem(node.attr.val.value.type));
+        Operand* src   = tensorVals.at(&operand);
+        auto     elem  = convert(tensorElem(node.attr.val.value.type));
         auto     shape = node.tensorDims;
         size_t   total = tensorSize(shape);
         Operand* dst   = newTensorTemp(shape, elem);
@@ -318,6 +393,8 @@ namespace ME
             Operand* s = tensorElemPtr(src, elem, total, i, false);
             size_t   v = getNewRegId();
             insert(createLoadInst(elem, s, v));
+
+            // +t：结果就是原值；-t：0 - v
             size_t r = v;
             if (node.op == FE::AST::Operator::SUB)
             {
@@ -333,12 +410,15 @@ namespace ME
         tensorVals[&node] = dst;
     }
 
+    // 张量逐元素二元运算：支持 张量⊗张量、张量⊗标量（标量广播）
     void ASTCodeGen::handleTensorBinary(
         FE::AST::BinaryExpr& node, FE::AST::ExprNode& lhs, FE::AST::ExprNode& rhs, Module* m)
     {
         bool lhsTensor = isTensorNode(lhs);
         bool rhsTensor = isTensorNode(rhs);
 
+        // 先分别求值：张量留首地址，标量留寄存器
+        // 标量在循环外只算一次，循环内复用，实现“广播”
         apply(*this, lhs, m);
         Operand* lhsPtr = lhsTensor ? tensorVals.at(&lhs) : nullptr;
         size_t   lhsReg = lhsTensor ? 0 : getMaxReg();
@@ -347,11 +427,12 @@ namespace ME
         Operand* rhsPtr = rhsTensor ? tensorVals.at(&rhs) : nullptr;
         size_t   rhsReg = rhsTensor ? 0 : getMaxReg();
 
-        auto   elem  = convert(tensorElem(node.attr.val.value.type));
-        auto   shape = node.tensorDims;
-        size_t total = tensorSize(shape);
-        Operand* dst = newTensorTemp(shape, elem);
+        auto     elem  = convert(tensorElem(node.attr.val.value.type));
+        auto     shape = node.tensorDims;
+        size_t   total = tensorSize(shape);
+        Operand* dst   = newTensorTemp(shape, elem);
 
+        // AST 运算符 -> IR 运算符（float 用 FADD/FMUL 等）
         bool isFloat = elem == DataType::F32;
         FE::AST::Operator astOp = node.op;
         Operator op = Operator::OTHER;
@@ -361,6 +442,7 @@ namespace ME
         else if (astOp == FE::AST::Operator::DIV) op = isFloat ? Operator::FDIV : Operator::DIV;
         else if (astOp == FE::AST::Operator::MOD) op = Operator::MOD;
 
+        // 逐元素：取两侧操作数（张量 load，标量用预先算好的寄存器），运算，存结果
         emitCountedLoop(total, [&](size_t i) {
             size_t   lv = lhsReg;
             size_t   rv = rhsReg;
@@ -387,6 +469,7 @@ namespace ME
         tensorVals[&node] = dst;
     }
 
+    // 矩阵乘 C = A @ B：三重循环 i,j,k，累加器放入口块
     void ASTCodeGen::handleTensorMatmul(
         FE::AST::BinaryExpr& node, FE::AST::ExprNode& lhs, FE::AST::ExprNode& rhs, Module* m)
     {
@@ -395,29 +478,33 @@ namespace ME
         apply(*this, rhs, m);
         Operand* bPtr = tensorVals.at(&rhs);
 
-        const auto& A = lhs.tensorDims;
-        const auto& B = rhs.tensorDims;
+        const auto& A = lhs.tensorDims;  // {M, N}
+        const auto& B = rhs.tensorDims;  // {N, P}
         size_t M = A[0], N = A[1], P = B[1];
 
-        auto     elem  = convert(tensorElem(node.attr.val.value.type));
-        bool     isF   = elem == DataType::F32;
-        Operand* cPtr  = newTensorTemp({static_cast<int>(M), static_cast<int>(P)}, elem);
+        auto     elem = convert(tensorElem(node.attr.val.value.type));
+        bool     isF  = elem == DataType::F32;
+        Operand* cPtr = newTensorTemp({static_cast<int>(M), static_cast<int>(P)}, elem);
 
+        // 累加器（每个 (i,j) 清零后累加 k 轮）
         size_t acc = getNewRegId();
         curFunc->getBlock(0)->insertFront(createAllocaInst(elem, acc));
 
         emitCountedLoop(M, [&](size_t i) {
             emitCountedLoop(P, [&](size_t j) {
+                // 每个输出元素先清零
                 if (isF)
                     insert(createStoreInst(elem, getImmeF32Operand(0.0f), getRegOperand(acc)));
                 else
                     insert(createStoreInst(elem, getImmeI32Operand(0), getRegOperand(acc)));
 
+                // k 循环：A[i*N+k] * B[k*P+j] 累加到 acc
                 emitCountedLoop(N, [&](size_t k) {
                     size_t iN = getNewRegId();
                     insert(createArithmeticI32Inst_ImmeLeft(Operator::MUL, static_cast<int>(N), i, iN));
                     size_t idxA = getNewRegId();
                     insert(createArithmeticI32Inst(Operator::ADD, iN, k, idxA));
+
                     size_t kP = getNewRegId();
                     insert(createArithmeticI32Inst_ImmeLeft(Operator::MUL, static_cast<int>(P), k, kP));
                     size_t idxB = getNewRegId();
@@ -429,9 +516,11 @@ namespace ME
                     size_t   bv = getNewRegId();
                     insert(createLoadInst(elem, ap, av));
                     insert(createLoadInst(elem, bp, bv));
+
                     size_t prod = getNewRegId();
                     if (isF) insert(createArithmeticF32Inst(Operator::FMUL, av, bv, prod));
                     else insert(createArithmeticI32Inst(Operator::MUL, av, bv, prod));
+
                     size_t cur = getNewRegId();
                     insert(createLoadInst(elem, getRegOperand(acc), cur));
                     size_t sum = getNewRegId();
@@ -440,6 +529,7 @@ namespace ME
                     insert(createStoreInst(elem, sum, getRegOperand(acc)));
                 });
 
+                // 把 acc 写到 C[i*P+j]
                 size_t iP = getNewRegId();
                 insert(createArithmeticI32Inst_ImmeLeft(Operator::MUL, static_cast<int>(P), i, iP));
                 size_t idxC = getNewRegId();

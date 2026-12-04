@@ -13,6 +13,8 @@ namespace FE::AST
         }
     }  // namespace
 
+    // 赋值两侧的类型兼容性：
+    // 指针只能赋给同元素类型的指针；指针和标量不能互赋；数值之间允许隐式转换。
     bool ASTChecker::checkAssignableType(Type* lhsType, Type* rhsType, const Node& node)
     {
         if (!lhsType || !rhsType)
@@ -62,6 +64,8 @@ namespace FE::AST
         return true;
     }
 
+    // 整体张量赋值：右侧必须是张量，元素类型相同、形状相同（未知形状放过）。
+    // 另外拒绝“首维未知”的整张量赋值，因为 codegen 无法确定拷贝长度。
     bool ASTChecker::checkTensorAssign(LeftValExpr& lhs, ExprNode& rhs, const Node& node)
     {
         Type* lhsType = lhs.attr.val.value.type;
@@ -97,6 +101,8 @@ namespace FE::AST
         return true;
     }
 
+    // 左值：名字 + 若干下标。
+    // 输出三件事：类型、是否可写（isLval）、const 时能否折叠出常量值。
     bool ASTChecker::visit(LeftValExpr& node)
     {
         node.isLval                = false;
@@ -209,6 +215,7 @@ namespace FE::AST
         bool  constExpr  = false;
         VarValue constValue;
 
+        // 标量：不能下标；可写；const 时把初值当常量
         if (!isPointer && !isArray)
         {
             if (hasIndex)
@@ -227,6 +234,8 @@ namespace FE::AST
                 }
             }
         }
+        // 指针形参：首维已丢弃，rank 只数尾维；
+        // 下标数达到 rank+1 才是元素，否则仍是指针（不可赋值）
         else if (isPointer)
         {
             // 指针形参：arrayDims 存放去掉第一维后的维度
@@ -335,6 +344,7 @@ namespace FE::AST
         return true;
     }
 
+    // 一元表达式：! 得 bool；+/- 保持类型；张量只支持 +/-（逐元素）。
     bool ASTChecker::visit(UnaryExpr& node)
     {
         if (!node.expr)
@@ -385,6 +395,8 @@ namespace FE::AST
         return ok;
     }
 
+    // 二元表达式：赋值单独一支（可写性/const/数组/张量整体），
+    // 其余按“张量运算 / 标量运算”分派。
     bool ASTChecker::visit(BinaryExpr& node)
     {
         if (!node.lhs || !node.rhs)
@@ -626,6 +638,8 @@ namespace FE::AST
         return ok;
     }
 
+    // 实参与形参逐个匹配：
+    // 先看数量，再按“张量 / 数组指针 / 标量”三类比较类型；多余的实参也要访问。
     bool ASTChecker::checkCallArgs(CallExpr& node, FuncDeclStmt& func)
     {
         size_t argCount   = node.args ? node.args->size() : 0;
@@ -658,6 +672,7 @@ namespace FE::AST
             Type* actualType = arg->attr.val.value.type;
             Type* expectType = param->type;
 
+            // 张量形参：实参必须是整体张量；元素类型相同；只比较已知的尾维
             if (isTensorType(param->type))
             {
                 if (!isTensorType(actualType))
@@ -704,6 +719,7 @@ namespace FE::AST
                 continue;
             }
 
+            // 数组形参：已退化为元素指针，比较“是不是指针 + 元素类型”
             if (isPointerType(expectType))
             {
                 if (!isPointerType(actualType))
@@ -721,6 +737,7 @@ namespace FE::AST
                     ok = false;
                 }
             }
+            // 标量形参：只要求两边都是标量，int/float 的转换交给 codegen
             else if (isScalarType(expectType))
             {
                 if (!isScalarType(actualType))
@@ -750,6 +767,7 @@ namespace FE::AST
         return ok;
     }
 
+    // 函数调用：先确认是函数（且没被同名变量遮蔽），再检查实参，最后取返回类型。
     bool ASTChecker::visit(CallExpr& node)
     {
         if (!node.func)
@@ -790,6 +808,7 @@ namespace FE::AST
         return ok;
     }
 
+    // 逗号表达式：从左到右依次求值，整个表达式的类型/常量性取最后一个子表达式。
     bool ASTChecker::visit(CommaExpr& node)
     {
         if (!node.exprs || node.exprs->empty())

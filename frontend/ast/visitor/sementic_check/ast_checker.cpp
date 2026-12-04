@@ -3,9 +3,11 @@
 
 namespace FE::AST
 {
+    // 整棵 AST 的入口：重置状态 -> 两遍遍历 -> 检查 main。
     bool ASTChecker::visit(Root& node)
     {
-        // 每次检查根节点都从干净的全局作用域开始
+        // 每次检查根节点都从干净的全局作用域开始：
+        // 清符号表、全局副本、错误列表，并复位所有“当前上下文”标志
         symTable.reset();
         glbSymbols.clear();
         errors.clear();
@@ -26,7 +28,8 @@ namespace FE::AST
 
         bool ok = true;
 
-        // 第一遍：预注册所有函数签名，支持前向调用和递归调用
+        // 第一遍：预注册所有函数签名，支持前向调用和递归调用。
+        // 这一遍只看函数名和签名，不检查函数体，也不碰变量。
         for (auto* stmt : *stmts)
         {
             if (!stmt) continue;
@@ -55,7 +58,8 @@ namespace FE::AST
             funcDecls[func->entry] = func;
         }
 
-        // 第二遍：按源码顺序检查顶层声明。全局作用域只允许变量声明和函数定义。
+        // 第二遍：按源码顺序检查顶层声明。
+        // 顺序遍历保证“先声明后使用”：全局初始化能引用前面已定义的变量。
         for (auto* stmt : *stmts)
         {
             if (!stmt) continue;
@@ -107,6 +111,7 @@ namespace FE::AST
         return ok && errors.empty();
     }
 
+    // 错误统一收集到 errors，格式 "line N: message"
     void ASTChecker::reportError(const Node& node, const std::string& message)
     {
         reportError(node.line_num, message);
@@ -114,10 +119,11 @@ namespace FE::AST
 
     void ASTChecker::reportError(int line, const std::string& message)
     {
-        if (line < 0) line = 1;
+        if (line < 0) line = 1;  // 合成节点可能没有位置，兜底成第 1 行
         errors.push_back("line " + std::to_string(line) + ": " + message);
     }
 
+    // 变量/常量登记前的“门禁”：名字冲突、同层重定义、全局副本
     bool ASTChecker::addVariable(Entry* entry, VarAttr& attr, const Node& node)
     {
         if (!entry)
@@ -128,12 +134,14 @@ namespace FE::AST
 
         const std::string& name = entry->getName();
 
+        // 全局层：变量不能和函数同名（函数不在符号表里，要单独查）
         if (symTable.isGlobalScope() && findFunction(entry))
         {
             reportError(node, "'" + name + "' is already declared as a function");
             return false;
         }
 
+        // 只有“同层”才是重定义；外层同名是合法的遮蔽
         VarAttr* old = symTable.getSymbol(entry);
         if (old && old->scopeLevel == symTable.getScopeDepth())
         {
@@ -141,6 +149,7 @@ namespace FE::AST
             return false;
         }
 
+        // 真正写入当前作用域（addSymbol 会把 scopeLevel 写进 attr）
         symTable.addSymbol(entry, attr);
 
         // 全局变量同时保留在 glbSymbols 中，供成员二 codegen 使用
@@ -149,6 +158,7 @@ namespace FE::AST
         return true;
     }
 
+    // 查变量：先查作用域栈（含全局层），再查全局副本兜底
     VarAttr* ASTChecker::findVariable(Entry* entry)
     {
         if (!entry) return nullptr;
@@ -162,6 +172,7 @@ namespace FE::AST
         return nullptr;
     }
 
+    // 查函数：函数单独存在 funcDecls 里
     FuncDeclStmt* ASTChecker::findFunction(Entry* entry)
     {
         if (!entry) return nullptr;
@@ -170,6 +181,8 @@ namespace FE::AST
         return it == funcDecls.end() ? nullptr : it->second;
     }
 
+    // 一组类型谓词。注意先看 TypeGroup：
+    // 指针/张量的 getBaseType() 也会返回元素基类型，不先分组会误判。
     bool ASTChecker::isVoidType(Type* type) { return type && type->getBaseType() == Type_t::VOID; }
 
     bool ASTChecker::isScalarType(Type* type)
@@ -204,17 +217,20 @@ namespace FE::AST
         return static_cast<PtrType*>(type)->base;
     }
 
+    // 张量相关谓词：TensorType 只存元素类型，形状在 VarAttr/节点上
     bool ASTChecker::isTensorType(Type* type)
     {
         return type && type->getTypeGroup() == TypeGroup::TENSOR;
     }
 
+    // 取张量元素类型（int/float）；非张量返回 nullptr
     Type* ASTChecker::tensorElementType(Type* type)
     {
         if (!isTensorType(type)) return nullptr;
         return static_cast<TensorType*>(type)->elem;
     }
 
+    // 形状比较：空形状表示“未知”（例如函数返回值），此时不做比较
     bool ASTChecker::sameTensorShape(const std::vector<int>& a, const std::vector<int>& b)
     {
         // 空的形状代表“未知”，此时不做形状比较
@@ -222,10 +238,11 @@ namespace FE::AST
         return a == b;
     }
 
+    // 把“张量类型 + 形状”一次写到表达式节点上
     void ASTChecker::setTensorExpr(ExprNode& node, Type* elem, const std::vector<int>& dims)
     {
         node.attr.val.value.type  = TypeFactory::getTensorType(elem);
-        node.attr.val.isConstexpr = false;
+        node.attr.val.isConstexpr = false;  // 张量不参与常量折叠
         node.tensorDims           = dims;
     }
 

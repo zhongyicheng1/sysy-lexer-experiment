@@ -81,6 +81,7 @@ namespace FE::AST
         return ptype;
     }
 
+    // 张量类型按元素类型缓存：tensor int / tensor float 各只有一个实例
     Type* TypeFactory::getTensorType(Type* elem)
     {
         if (!elem) return nullptr;

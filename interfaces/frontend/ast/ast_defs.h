@@ -249,14 +249,14 @@ namespace FE::AST
 
     struct VarAttr
     {
-        bool  isConstDecl;
-        Type* type;
-        int   scopeLevel;
+        bool  isConstDecl;   // 是否 const
+        Type* type;          // 基类型 / 指针 / 张量
+        int   scopeLevel;    // 声明所在作用域深度（同层重定义判断）
 
-        std::vector<int>      arrayDims;
-        std::vector<VarValue> initList;
-        bool                  isTensor;
-        bool                  isTensorParam;
+        std::vector<int>      arrayDims;      // 数组维度 / 张量形状
+        std::vector<VarValue> initList;       // 展平后的初值（全局 / const）
+        bool                  isTensor;       // 是否为张量变量
+        bool                  isTensorParam;  // 是否为张量形参（首维未知）
 
         VarAttr()
             : isConstDecl(false), type(voidType), scopeLevel(-1), arrayDims(), initList(), isTensor(false),
