@@ -51,12 +51,16 @@ namespace ME
     // 生成全局变量声明：@name = global <类型> <初值>
     void ASTCodeGen::handleGlobalVarDecl(FE::AST::VarDeclStmt* decls, Module* m)
     {
+            // ① 参数是“声明语句”，里面包着 VarDeclaration，再里面是声明项列表
+    //    VarDeclStmt::decl        -> VarDeclaration*
+    //    VarDeclaration::decls    -> vector<VarDeclarator*>*
+    //    任何一层为空都说明 AST 不完整，直接返回
         if (!decls->decl || !decls->decl->decls) return;
 
         for (auto* declarator : *decls->decl->decls)
         {
             auto* lvalue = static_cast<FE::AST::LeftValExpr*>(declarator->lval);
-
+            // ④ 从全局符号表取这个变量的属性：
             // 语义阶段已经把全局变量的类型、维度、展平初值存进 glbSymbols
             const auto& attr = glbSymbols.at(lvalue->entry);
             const auto  type = convert(attr.type);  // 张量会取到元素类型
@@ -85,7 +89,7 @@ namespace ME
         libFuncRegister(m);
 
         if (!node.getStmts()) return;
-
+        // ② 按源码顺序处理顶层语句
         for (auto* stmt : *node.getStmts())
         {
             // 全局变量：走专门的全局声明生成
@@ -218,6 +222,7 @@ namespace ME
 
     std::list<Instruction*> ASTCodeGen::createTypeConvertInst(DataType from, DataType to, size_t srcReg)
     {
+        // ① 相同类型：不需要指令
         if (from == to) return {};
         ASSERT((from == DataType::I1) || (from == DataType::I32) || (from == DataType::F32));
         ASSERT((to == DataType::I1) || (to == DataType::I32) || (to == DataType::F32));
@@ -232,6 +237,7 @@ namespace ME
                 {
                     case DataType::I32:
                     {
+                        // bool -> int：零扩展
                         size_t    destReg = getNewRegId();
                         ZextInst* zext    = createZextInst(srcReg, destReg, 1, 32);
                         insts.push_back(zext);
@@ -239,6 +245,7 @@ namespace ME
                     }
                     case DataType::F32:
                     {
+                        // bool -> float：先 zext 成 i32，再 sitofp
                         size_t    i32Reg = getNewRegId();
                         ZextInst* zext   = createZextInst(srcReg, i32Reg, 1, 32);
                         insts.push_back(zext);
@@ -256,6 +263,7 @@ namespace ME
                 {
                     case DataType::I1:
                     {
+                        // int -> bool：判断是否不等于 0
                         size_t    destReg = getNewRegId();
                         IcmpInst* icmp    = createIcmpInst_ImmeRight(ICmpOp::NE, srcReg, 0, destReg);
                         insts.push_back(icmp);
@@ -263,6 +271,7 @@ namespace ME
                     }
                     case DataType::F32:
                     {
+                        // int -> float：有符号整转浮
                         size_t destReg = getNewRegId();
                         insts.push_back(createSI2FPInst(srcReg, destReg));
                         break;
@@ -275,6 +284,7 @@ namespace ME
             {
                 switch (to)
                 {
+                    // float -> bool：判断是否不等于 0.0
                     case DataType::I1:
                     {
                         size_t    destReg = getNewRegId();
@@ -282,6 +292,7 @@ namespace ME
                         insts.push_back(fcmp);
                         break;
                     }
+                    // float -> int：截断取整
                     case DataType::I32:
                     {
                         size_t destReg = getNewRegId();

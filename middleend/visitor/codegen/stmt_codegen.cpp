@@ -14,8 +14,11 @@ namespace ME
     // 把 reg 从 from 类型转换成 to 类型，返回转换结果所在的寄存器。
     size_t ASTCodeGen::castReg(DataType from, DataType to, size_t reg)
     {
+        // ① 类型相同：不用转，直接用原寄存器
         if (from == to) return reg;
+        // ② 生成转换指令并插入当前块
         for (auto* inst : createTypeConvertInst(from, to, reg)) insert(inst);
+        // ③ 转换结果在最后分配的寄存器里
         return getMaxReg();
     }
 

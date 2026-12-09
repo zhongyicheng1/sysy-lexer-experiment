@@ -21,8 +21,11 @@ namespace ME
 
     DataType ASTCodeGen::convert(FE::AST::Type* at)
     {
+        // ① 空类型：未知
         if (!at) return DataType::UNK;
+        // ② 指针（数组形参）：IR 里统一 ptr
         if (at->getTypeGroup() == FE::AST::TypeGroup::POINTER) return DataType::PTR;
+        // ③ 其余按基类型查表
         return at2dt[static_cast<size_t>(at->getBaseType())];
     }
 
