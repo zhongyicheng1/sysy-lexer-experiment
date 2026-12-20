@@ -10,6 +10,9 @@
 #include <middleend/pass/unify_return.h>
 #include <middleend/pass/eliminate_unreachable.h>
 #include <middleend/pass/dce.h>
+#include <middleend/pass/tco.h>
+#include <middleend/pass/fre_bb.h>
+#include <middleend/pass/gvn_gcm.h>
 #include <middleend/pass/adce.h>
 #include <middleend/pass/licm.h>
 
@@ -326,7 +329,11 @@ int main(int argc, char** argv)
              * - 激进死代码消除（基于控制依赖图，需删除死循环）
              * - 难度不低于上述 pass 的其它优化
              */
-            // 下面这个 pass 可以作为参考，主要是示范如何通过cache获取分析pass的结果
+            // 尾递归转循环必须在 UnifyReturn 之前：
+            // UnifyReturn 会把多个 ret 合并成 phi，从而破坏“call 后紧跟 ret”的尾调用形状。
+            ME::TCOPass tcoPass;
+            tcoPass.runOnModule(m);
+
             ME::UnifyReturnPass unifyReturnPass;
             unifyReturnPass.runOnModule(m);
 
@@ -336,7 +343,13 @@ int main(int argc, char** argv)
             ME::DCEPass dcePass;
             dcePass.runOnModule(m);
 
+            ME::FREBasicBlockPass frePass;
+            frePass.runOnModule(m);
+
             // 成员 B 的 Mem2RegPass 接在这里
+
+            ME::GVNGCMpass gvnGcmPass;
+            gvnGcmPass.runOnModule(m);
 
             ME::ADCEPass adcePass;
             adcePass.runOnModule(m);
