@@ -48,24 +48,426 @@ namespace ME
             DataType::VOID, "llvm.memset.p0.i32", {DataType::PTR, DataType::I8, DataType::I32, DataType::I1}));
     }
 
+    void ASTCodeGen::emit(Instruction* inst)
+    {
+        if (!curBlock) { ERROR("No current block when emitting an instruction"); }
+
+        // LLVM IR 要求基本块以终结指令结尾。若当前块已经以 ret/br 结束，
+        // 后续指令放入一个新的不可达块，保证生成的 IR 结构合法。
+        if (blockTerminated(curBlock))
+        {
+            Block* dead = createBlock("unreachable");
+            curBlock    = dead;
+        }
+        curBlock->insertBack(inst);
+    }
+
+    void ASTCodeGen::emitAlloca(Instruction* inst)
+    {
+        // 局部变量的 alloca 统一放在函数入口块，避免循环体内的声明导致栈持续增长。
+        if (!entryBlock)
+        {
+            emit(inst);
+            return;
+        }
+        entryBlock->insertFront(inst);
+    }
+
+    bool ASTCodeGen::blockTerminated(Block* block)
+    {
+        return block && !block->insts.empty() && block->insts.back()->isTerminator();
+    }
+
+    void ASTCodeGen::terminateFunction()
+    {
+        if (!curFunc) return;
+
+        DataType retType = curFunc->funcDef->retType;
+        for (auto& [label, block] : curFunc->blocks)
+        {
+            (void)label;
+            if (blockTerminated(block)) continue;
+
+            if (retType == DataType::VOID) block->insertBack(new RetInst(DataType::VOID));
+            else if (retType == DataType::F32) block->insertBack(new RetInst(DataType::F32, getImmeF32Operand(0.0f)));
+            else block->insertBack(new RetInst(DataType::I32, getImmeI32Operand(0)));
+        }
+    }
+
+    void ASTCodeGen::enterScope()
+    {
+        name2reg.enterScope();
+        varScopes.emplace_back();
+        constScopes.emplace_back();
+        scopeLevel++;
+    }
+
+    void ASTCodeGen::exitScope()
+    {
+        name2reg.exitScope();
+        ASSERT(!varScopes.empty() && !constScopes.empty());
+        varScopes.pop_back();
+        constScopes.pop_back();
+        scopeLevel--;
+    }
+
+    void ASTCodeGen::addLocalVar(FE::Sym::Entry* entry, const FE::AST::VarAttr& attr, size_t ptrReg)
+    {
+        ASSERT(!varScopes.empty() && "Local variable declared outside a scope");
+        name2reg.addSymbol(entry, ptrReg);
+        varScopes.back()[entry] = attr;
+        reg2attr[ptrReg]        = attr;
+    }
+
+    void ASTCodeGen::pushLoop(size_t breakLabel, size_t continueLabel)
+    {
+        loopStack.emplace_back(breakLabel, continueLabel);
+    }
+
+    void ASTCodeGen::popLoop()
+    {
+        ASSERT(!loopStack.empty() && "No loop to pop");
+        loopStack.pop_back();
+    }
+
+    FE::AST::VarAttr* ASTCodeGen::lookupVar(FE::Sym::Entry* entry)
+    {
+        if (!entry) return nullptr;
+
+        for (auto it = varScopes.rbegin(); it != varScopes.rend(); ++it)
+        {
+            auto found = it->find(entry);
+            if (found != it->end()) return &found->second;
+        }
+
+        auto global = globalAttrs.find(entry);
+        if (global != globalAttrs.end()) return &global->second;
+
+        auto sym = glbSymbols.find(entry);
+        if (sym != glbSymbols.end()) return const_cast<FE::AST::VarAttr*>(&sym->second);
+
+        return nullptr;
+    }
+
+    FE::AST::FuncDeclStmt* ASTCodeGen::lookupFunc(FE::Sym::Entry* entry)
+    {
+        if (!entry) return nullptr;
+
+        auto own = ownFuncDecls.find(entry);
+        if (own != ownFuncDecls.end()) return own->second;
+
+        auto decl = funcDecls.find(entry);
+        if (decl != funcDecls.end()) return decl->second;
+
+        return nullptr;
+    }
+
+    bool ASTCodeGen::isGlobalVar(FE::Sym::Entry* entry)
+    {
+        if (!entry) return false;
+
+        // 局部作用域中的同名符号会遮蔽全局变量
+        if (name2reg.getReg(entry) != static_cast<size_t>(-1)) return false;
+
+        return globalAttrs.count(entry) != 0 || glbSymbols.count(entry) != 0;
+    }
+
+    DataType ASTCodeGen::elementType(const FE::AST::VarAttr& attr)
+    {
+        if (attr.type && attr.type->getTypeGroup() == FE::AST::TypeGroup::POINTER)
+        {
+            auto* ptrType = static_cast<FE::AST::PtrType*>(attr.type);
+            return convert(ptrType->base);
+        }
+        return convert(attr.type);
+    }
+
+    DataType ASTCodeGen::paramType(FE::AST::ParamDeclarator* param)
+    {
+        if (!param) return DataType::I32;
+
+        // SysY 中形参数组会退化为指向元素的指针 (也兼容 int a[N] 写法)
+        if (param->dims && !param->dims->empty()) return DataType::PTR;
+        return convert(param->type);
+    }
+
+    bool ASTCodeGen::getCallSignature(
+        FE::Sym::Entry* entry, DataType& retType, std::vector<DataType>& paramTypes)
+    {
+        paramTypes.clear();
+        if (!entry) return false;
+
+        if (auto* decl = lookupFunc(entry))
+        {
+            retType = convert(decl->retType);
+            if (decl->params)
+            {
+                for (auto* param : *decl->params) paramTypes.push_back(paramType(param));
+            }
+            return true;
+        }
+
+        const std::string& name = entry->getName();
+
+        if (name == "getint" || name == "getch")
+        {
+            retType = DataType::I32;
+            return true;
+        }
+        if (name == "getarray")
+        {
+            retType = DataType::I32;
+            paramTypes.push_back(DataType::PTR);
+            return true;
+        }
+        if (name == "getfloat")
+        {
+            retType = DataType::F32;
+            return true;
+        }
+        if (name == "getfarray")
+        {
+            retType = DataType::I32;
+            paramTypes.push_back(DataType::PTR);
+            return true;
+        }
+        if (name == "putint" || name == "putch")
+        {
+            retType = DataType::VOID;
+            paramTypes.push_back(DataType::I32);
+            return true;
+        }
+        if (name == "putarray")
+        {
+            retType = DataType::VOID;
+            paramTypes.push_back(DataType::I32);
+            paramTypes.push_back(DataType::PTR);
+            return true;
+        }
+        if (name == "putfloat")
+        {
+            retType = DataType::VOID;
+            paramTypes.push_back(DataType::F32);
+            return true;
+        }
+        if (name == "putfarray")
+        {
+            retType = DataType::VOID;
+            paramTypes.push_back(DataType::I32);
+            paramTypes.push_back(DataType::PTR);
+            return true;
+        }
+        if (name == "_sysy_starttime" || name == "_sysy_stoptime")
+        {
+            retType = DataType::VOID;
+            paramTypes.push_back(DataType::I32);
+            return true;
+        }
+        // sylib.h 中的宏名称
+        if (name == "starttime" || name == "stoptime")
+        {
+            retType = DataType::VOID;
+            paramTypes.push_back(DataType::I32);
+            return true;
+        }
+        if (name == "llvm.memset.p0.i32")
+        {
+            retType = DataType::VOID;
+            paramTypes = {DataType::PTR, DataType::I8, DataType::I32, DataType::I1};
+            return true;
+        }
+
+        return false;
+    }
+
+    size_t ASTCodeGen::operandReg(Operand* op)
+    {
+        if (!op) ERROR("Null operand when a register is required");
+        if (op->getType() != OperandType::REG) ERROR("Operand is not a register");
+        return static_cast<RegOperand*>(op)->regNum;
+    }
+
+    size_t ASTCodeGen::emitExpr(FE::AST::ExprNode& node, Module* m)
+    {
+        lastReg  = 0;
+        lastType = DataType::UNK;
+        apply(*this, node, m);
+        return lastReg;
+    }
+
+    size_t ASTCodeGen::emitBool(FE::AST::ExprNode& node, Module* m)
+    {
+        size_t   reg  = emitExpr(node, m);
+        DataType from = lastType == DataType::UNK ? typeOf(node) : lastType;
+
+        reg = convertValue(from, DataType::I1, reg);
+        lastReg  = reg;
+        lastType = DataType::I1;
+        return reg;
+    }
+
     void ASTCodeGen::handleGlobalVarDecl(FE::AST::VarDeclStmt* decls, Module* m)
     {
-        // TODO(Lab 3-2): 生成全局变量声明 IR（支持标量与数组的初值）
-        (void)decls;
-        (void)m;
-        TODO("Lab3-2: Implement global var declaration IR generation");
+        if (!decls || !decls->decl) return;
+
+        FE::AST::VarDeclaration* decl = decls->decl;
+        DataType                 base = convert(decl->type);
+        if (!decl->decls) return;
+
+        for (auto* declarator : *decl->decls)
+        {
+            if (!declarator) continue;
+
+            auto* lval  = dynamic_cast<FE::AST::LeftValExpr*>(declarator->lval);
+            auto* entry = lval ? lval->entry : nullptr;
+            if (!entry) continue;
+
+            FE::AST::VarAttr* found = lookupVar(entry);
+            ASSERT(found && "Global variable attribute not collected");
+            FE::AST::VarAttr attr = *found;
+
+            // 如果语义检查器没有给出属性，则从声明语法中补齐维度信息
+            if (attr.arrayDims.empty() && lval && lval->indices && !lval->indices->empty())
+                attr.arrayDims = evalDims(lval->indices);
+
+            const std::string& name = entry->getName();
+
+            if (attr.arrayDims.empty())
+            {
+                FE::AST::VarValue value;
+                bool              hasInit = false;
+
+                if (!attr.initList.empty())
+                {
+                    value   = attr.initList[0];
+                    hasInit = true;
+                }
+                else if (declarator->init)
+                {
+                    hasInit = evalScalarInitializer(declarator->init, base, value);
+                }
+
+                Operand* initOp = nullptr;
+                if (hasInit)
+                {
+                    if (base == DataType::F32) initOp = getImmeF32Operand(value.getFloat());
+                    else initOp = getImmeI32Operand(value.getInt());
+                }
+
+                m->globalVars.push_back(new GlbVarDeclInst(base, name, initOp));
+            }
+            else
+            {
+                size_t total = 1;
+                for (int dim : attr.arrayDims)
+                {
+                    ASSERT(dim > 0 && "Array dimension must be positive");
+                    total *= static_cast<size_t>(dim);
+                }
+
+                if (attr.initList.size() < total)
+                {
+                    FE::AST::VarValue zero =
+                        (base == DataType::F32) ? FE::AST::VarValue(0.0f) : FE::AST::VarValue(0);
+                    attr.initList.resize(total, zero);
+                }
+
+                if (declarator->init)
+                {
+                    // 语义检查器通常会填好 initList；若没有，则由 codegen 自行展开
+                    bool needFlatten = true;
+                    if (!attr.initList.empty() && !found->initList.empty()) needFlatten = false;
+                    if (needFlatten)
+                    {
+                        attr.initList.assign(total, (base == DataType::F32) ? FE::AST::VarValue(0.0f)
+                                                                            : FE::AST::VarValue(0));
+                        flattenInitializer(declarator->init, attr.arrayDims, 0, 0, attr.initList, base);
+                    }
+                }
+
+                m->globalVars.push_back(new GlbVarDeclInst(base, name, attr));
+            }
+        }
+    }
+
+    void ASTCodeGen::collectTopLevel(FE::AST::Root& node)
+    {
+        if (!node.getStmts()) return;
+
+        for (auto* stmt : *node.getStmts())
+        {
+            if (!stmt) continue;
+
+            if (auto* func = dynamic_cast<FE::AST::FuncDeclStmt*>(stmt))
+            {
+                ownFuncDecls[func->entry] = func;
+                continue;
+            }
+
+            auto* varDeclStmt = dynamic_cast<FE::AST::VarDeclStmt*>(stmt);
+            if (!varDeclStmt || !varDeclStmt->decl) continue;
+
+            FE::AST::VarDeclaration* decl = varDeclStmt->decl;
+            if (!decl->decls) continue;
+
+            for (auto* declarator : *decl->decls)
+            {
+                if (!declarator) continue;
+                auto* lval  = dynamic_cast<FE::AST::LeftValExpr*>(declarator->lval);
+                auto* entry = lval ? lval->entry : nullptr;
+                if (!entry) continue;
+
+                FE::AST::VarAttr attr;
+                auto             known = glbSymbols.find(entry);
+                if (known != glbSymbols.end()) attr = known->second;
+                else
+                {
+                    attr = FE::AST::VarAttr(decl->type, decl->isConstDecl, 0);
+                    attr.arrayDims = evalDims(lval && lval->indices ? lval->indices : nullptr);
+                }
+
+                if (attr.arrayDims.empty() && lval && lval->indices && !lval->indices->empty())
+                    attr.arrayDims = evalDims(lval->indices);
+
+                globalAttrs[entry] = attr;
+
+                if (!decl->isConstDecl) continue;
+
+                if (!attr.initList.empty())
+                {
+                    FE::AST::VarValue value = attr.initList[0];
+                    if (convert(decl->type) == DataType::F32) value = FE::AST::VarValue(value.getFloat());
+                    else value = FE::AST::VarValue(value.getInt());
+                    globalConsts[entry] = value;
+                }
+                else if (declarator->init)
+                {
+                    FE::AST::VarValue value;
+                    if (evalScalarInitializer(declarator->init, convert(decl->type), value))
+                        globalConsts[entry] = value;
+                }
+            }
+        }
     }
 
     void ASTCodeGen::visit(FE::AST::Root& node, Module* m)
     {
-        // 示例：注册库函数
+        // 注册库函数
         libFuncRegister(m);
 
-        // TODO(Lab 3-2): 生成模块级 IR
-        // 处理顶层语句：全局变量声明、函数定义等
-        (void)node;
-        (void)m;
-        TODO("Lab3-2: Implement Root IR generation");
+        // 先收集所有顶层声明，保证函数前向调用与全局变量信息可用
+        collectTopLevel(node);
+
+        if (!node.getStmts()) return;
+        for (auto* stmt : *node.getStmts())
+        {
+            if (!stmt) continue;
+
+            if (auto* varDecl = dynamic_cast<FE::AST::VarDeclStmt*>(stmt))
+                handleGlobalVarDecl(varDecl, m);
+            else
+                apply(*this, *stmt, m);
+        }
     }
 
     LoadInst* ASTCodeGen::createLoadInst(DataType t, Operand* ptr, size_t resReg)
