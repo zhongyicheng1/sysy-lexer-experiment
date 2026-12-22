@@ -9,6 +9,7 @@
 #include <middleend/module/ir_module.h>
 #include <middleend/pass/dce.h>
 #include <middleend/pass/eliminate_unreachable.h>
+#include <middleend/pass/mem2reg.h>
 #include <middleend/pass/unify_return.h>
 
 #include <backend/mir/m_module.h>
@@ -333,6 +334,9 @@ int main(int argc, char** argv)
 
             ME::DCEPass dcePass;
             dcePass.runOnModule(m);
+
+            ME::Mem2RegPass mem2RegPass;
+            mem2RegPass.runOnModule(m);
         }
 
         if (step == "-llvm")
