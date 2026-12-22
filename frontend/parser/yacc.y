@@ -313,6 +313,14 @@ PARAM_DECLARATOR:
         Entry* entry = Entry::getEntry($2);
         $$ = new ParamDeclarator($1, entry, dim, @1.begin.line, @1.begin.column);
     }
+    | TYPE IDENT LBRACKET RBRACKET ARRAY_DIMENSION_EXPR_LIST {
+        std::vector<ExprNode*>* dim = new std::vector<ExprNode*>();
+        dim->emplace_back(new LiteralExpr(-1, @3.begin.line, @3.begin.column));
+        for (auto* expr : *$5) dim->push_back(expr);
+        delete $5;
+        Entry* entry = Entry::getEntry($2);
+        $$ = new ParamDeclarator($1, entry, dim, @1.begin.line, @1.begin.column);
+    }
     | TYPE IDENT LBRACKET INT_CONST RBRACKET {
         std::vector<ExprNode*>* dim = new std::vector<ExprNode*>();
         dim->emplace_back(new LiteralExpr($4, @4.begin.line, @4.begin.column));

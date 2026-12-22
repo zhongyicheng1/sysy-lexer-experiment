@@ -1914,7 +1914,7 @@ namespace FE
         /// Constants.
         enum
         {
-            yylast_  = 330,  ///< Last index in yytable_.
+            yylast_  = 349,  ///< Last index in yytable_.
             yynnts_  = 41,   ///< Number of nonterminal symbols.
             yyfinal_ = 67    ///< Termination state number.
         };
