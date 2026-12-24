@@ -404,10 +404,18 @@ namespace ME
         // 不跨块、不插 phi，直接维护块内当前值并替换 load。
         void runBlockLocalMem2Reg(Function& function)
         {
+            // allocas 的 key 是“alloca 指令的结果操作数”（例如 %x），
+            // value 是 AllocaAccessInfo，记录这个变量的访问情况：
+            //   hasAccess          ：是否出现过 load/store；
+            //   accessBlock        ：第一次访问所在的基本块；
+            //   firstAccessIsStore ：第一次访问是 store 还是 load；
+            //   multipleBlocks     ：是否在多个不同基本块中都出现过访问；
+            //   promotable         ：最终是否可交给简单 mem2reg 提升。
             std::unordered_map<Operand*, AllocaAccessInfo> allocas;
 
             for (auto& [blockId, block] : function.blocks)
             {
+                // 防御性判断：异常 IR 中块指针可能为空。
                 if (!block) continue;
 
                 for (Instruction* instruction : block->insts)
@@ -430,19 +438,27 @@ namespace ME
 
             if (allocas.empty()) return;
 
+            // 这个 lambda 负责记录“某次 load/store 访问了哪个 alloca”。
+            // [&] 表示按引用捕获外层变量，所以它能修改 allocas。
+            // 参数 pointer 是 load/store 使用的地址操作数；
+            // 参数 block 是这次访问所在的块；
+            // 参数 isStore 表示这次访问是 store(true) 还是 load(false)。
             auto recordAccess = [&](Operand* pointer, Block* block, bool isStore) {
+                // 在 allocas 表中查找这个地址；找不到说明它不是目标标量 alloca。
                 auto it = allocas.find(pointer);
                 if (it == allocas.end()) return;
 
                 AllocaAccessInfo& info = it->second;
                 if (!info.hasAccess)
                 {
+                    // 第一次遇到这个 alloca：记录首次访问的块和类型。
                     info.hasAccess          = true;
                     info.accessBlock        = block;
                     info.firstAccessIsStore = isStore;
                 }
                 else if (info.accessBlock != block)
                 {
+                    // 后续访问出现在另一个块，标记为跨块访问。
                     info.multipleBlocks = true;
                 }
             };
@@ -458,11 +474,13 @@ namespace ME
                     if (instruction->opcode == Operator::LOAD)
                     {
                         auto* load = static_cast<LoadInst*>(instruction);
+                        // load 使用 alloca 地址作为 ptr，isStore=false。
                         recordAccess(load->ptr, block, false);
                     }
                     else if (instruction->opcode == Operator::STORE)
                     {
                         auto* store = static_cast<StoreInst*>(instruction);
+                        // store 使用 alloca 地址作为 ptr，isStore=true。
                         recordAccess(store->ptr, block, true);
                     }
                 }
@@ -471,12 +489,18 @@ namespace ME
             bool hasPromotable = false;
             for (auto& [result, info] : allocas)
             {
+                // “可提升” = 能否把内存变量转换成 SSA 寄存器值。
+                // 简单路径的判定条件：
+                //   有访问 + 不跨块 + 第一次访问是 store。
+                // 这样能保证同一块内 load 之前已经有一个确定的值。
                 info.promotable = info.hasAccess && !info.multipleBlocks && info.firstAccessIsStore;
                 hasPromotable   = hasPromotable || info.promotable;
             }
 
             if (!hasPromotable) return;
 
+            // currentValue[alloca]：在块内扫描时，这个变量当前对应的 SSA 值。
+            // loadValues[loadResult]：某个 load 的结果应该替换成哪个值。
             std::unordered_map<Operand*, Operand*> currentValue;
             for (auto& [result, info] : allocas)
             {
@@ -501,6 +525,8 @@ namespace ME
                         auto infoIt = allocas.find(store->ptr);
                         if (infoIt == allocas.end() || !infoIt->second.promotable) continue;
 
+                        // 遇到写这个变量的 store：当前值变成 store 的值。
+                        // resolveLoad 会继续追溯 store 值本身是不是另一个 load 的结果。
                         currentValue[store->ptr] = resolveLoad(store->val, loadValues);
                     }
                     else if (instruction->opcode == Operator::LOAD)
@@ -511,8 +537,11 @@ namespace ME
                         if (infoIt == allocas.end() || !infoIt->second.promotable) continue;
 
                         auto valueIt = currentValue.find(load->ptr);
+                        // 当前还没有确定值，这个 load 无法在简单路径中替换；
+                        // 后面的一致性检查会整体退出，交给完整 mem2reg。
                         if (valueIt == currentValue.end() || !valueIt->second || !load->res) continue;
 
+                        // 记录这个 load 的结果应该使用哪个当前值。
                         loadValues[load->res] = resolveLoad(valueIt->second, loadValues);
                     }
                 }
@@ -531,6 +560,8 @@ namespace ME
                     auto  infoIt = allocas.find(load->ptr);
                     if (infoIt == allocas.end() || !infoIt->second.promotable) continue;
 
+                    // 只要有 load 没有被记录替换值，就不能删除 alloca；
+                    // 整个简单路径直接返回，避免只改一部分造成不一致。
                     if (loadValues.find(load->res) == loadValues.end()) return;
                 }
             }
@@ -541,6 +572,7 @@ namespace ME
             for (auto& [loadResult, value] : loadValues)
             {
                 Operand* resolved = resolveLoad(value, loadValues);
+                // 解析后若仍是某个 load 结果，说明替换链未闭合，放弃简单路径。
                 if (loadValues.find(resolved) != loadValues.end()) return;
 
                 finalValues[loadResult] = resolved;
@@ -551,6 +583,7 @@ namespace ME
             if (!finalValues.empty())
             {
                 // 批量一次扫描完成所有 load 结果的使用替换。
+                // 必须先替换所有使用，再删除 load，否则会产生悬空引用。
                 replaceAllUsesInFunction(function, finalValues);
                 changed = true;
             }
@@ -577,16 +610,19 @@ namespace ME
                         if (instruction->opcode == Operator::LOAD)
                         {
                             auto* load = static_cast<LoadInst*>(instruction);
+                            // load 的结果已经替换成最终值，可以删除该 load。
                             remove     = finalValues.find(load->res) != finalValues.end();
                         }
                         else if (instruction->opcode == Operator::STORE)
                         {
                             auto* store = static_cast<StoreInst*>(instruction);
+                            // 写往被提升 alloca 的 store 已经无用，可以删除。
                             remove      = promotedAllocas.find(store->ptr) != promotedAllocas.end();
                         }
                         else if (instruction->opcode == Operator::ALLOCA)
                         {
                             auto* alloca = static_cast<AllocaInst*>(instruction);
+                            // 被提升的 alloca 本身也删除。
                             remove       = promotedAllocas.find(alloca->res) != promotedAllocas.end();
                         }
                     }
