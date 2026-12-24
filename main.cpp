@@ -10,6 +10,7 @@
 #include <middleend/pass/unify_return.h>
 #include <middleend/pass/eliminate_unreachable.h>
 #include <middleend/pass/dce.h>
+#include <middleend/pass/mem2reg.h>
 #include <middleend/pass/tco.h>
 #include <middleend/pass/fre_bb.h>
 #include <middleend/pass/gvn_gcm.h>
@@ -343,10 +344,11 @@ int main(int argc, char** argv)
             ME::DCEPass dcePass;
             dcePass.runOnModule(m);
 
+            ME::Mem2RegPass mem2RegPass;
+            mem2RegPass.runOnModule(m);
+
             ME::FREBasicBlockPass frePass;
             frePass.runOnModule(m);
-
-            // 成员 B 的 Mem2RegPass 接在这里
 
             ME::GVNGCMpass gvnGcmPass;
             gvnGcmPass.runOnModule(m);
