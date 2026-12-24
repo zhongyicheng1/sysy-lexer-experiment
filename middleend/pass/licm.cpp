@@ -18,6 +18,8 @@ namespace ME
 {
     namespace
     {
+        // 一个自然循环的描述：循环头、preheader、循环块集合、
+        // 循环内写过的指针、是否含 call，以及条件分支内部的目标块。
         struct LoopInfo
         {
             size_t              header = 0;
@@ -29,6 +31,7 @@ namespace ME
             int                 headerDfn = 0;
         };
 
+        // 目的：取指令定义的结果操作数，用于判断值是否在循环内定义。
         Operand* getResult(Instruction* inst)
         {
             switch (inst->opcode)
@@ -62,13 +65,22 @@ namespace ME
         }
     }  // namespace
 
+    // 目的：把循环中每次迭代都不变的计算移到循环外。
+    // 流程：
+    //   1. 用 CFG 的 DFS 树找回边，构造自然循环；
+    //   2. 为每个循环寻找唯一 preheader；
+    //   3. 收集循环内 store 目标、call 和条件分支内部块；
+    //   4. 从循环内指令中递归判断不变量，并尝试移动到 preheader。
+    // 注意：load 只在无 call、无同名 store 且为标量地址时外提；
+    //       条件分支内部的除法、除零常量也不外提。
     void LICMPass::runOnFunction(Function& function)
     {
         auto* cfg = Analysis::AM.get<Analysis::CFG>(function);
         const size_t n = cfg->G_id.size();
         if (n == 0) return;
 
-        // ---------- DFS 树 ----------
+        // 第一步：DFS 树。dfn 是进入时间，parent 是 DFS 父亲，
+        // isAncestor 通过不断沿 parent 上走判断祖先关系。
         std::vector<int> dfn(n, -1), parent(n, -1);
         int              timer = 0;
 
@@ -92,7 +104,9 @@ namespace ME
             return false;
         };
 
-        // ---------- 回边 -> 自然循环 ----------
+        // 第二步：回边 -> 自然循环。
+        // 若边 u -> v 满足 v 是 u 的祖先（或 u==v），则 v 是循环头；
+        // 从 u 开始沿前驱反向收集所有能到达 v 的块，构成自然循环。
         std::map<size_t, LoopInfo> loops;
 
         for (size_t u = 0; u < n; ++u)
@@ -128,7 +142,8 @@ namespace ME
             }
         }
 
-        // ---------- 结果定义位置 ----------
+        // 第三步：建立“结果 -> 定义指令/所在块”和“指令 -> 所在块”的表，
+        // 用于递归判断不变量。
         std::map<Operand*, Instruction*> defInst;
         std::map<Operand*, size_t>       defBlock;
         std::map<Instruction*, size_t>   instBlock;
@@ -146,7 +161,8 @@ namespace ME
             }
         }
 
-        // 内层循环先处理，外层循环随后可以继续外提
+        // 第四步：内层循环先处理，外层循环随后可以继续外提。
+        // headerDfn 更大表示循环头更靠后，通常是内层循环。
         std::vector<LoopInfo*> order;
         for (auto& [header, loop] : loops) order.push_back(&loop);
         std::sort(order.begin(), order.end(), [](LoopInfo* a, LoopInfo* b) {
@@ -157,7 +173,8 @@ namespace ME
         {
             for (auto* loop : order)
             {
-                // preheader：循环外唯一前驱，且只跳转到 header
+                // 第五步：寻找 preheader。
+                // preheader 必须是循环外唯一前驱，且只跳转到循环头。
                 std::vector<size_t> outsidePreds;
                 for (int p : cfg->invG_id[loop->header])
                 {
@@ -171,7 +188,8 @@ namespace ME
                 if (cfg->G_id[pre].size() != 1 || cfg->G_id[pre][0] != loop->header) continue;
                 loop->preheader = pre;
 
-                // 循环内的 store 目标与 call
+                // 收集循环内可能改变内存或控制流的信息：
+                // store 目标用于阻止同名 load 外提；call 保守阻止 load 外提。
                 loop->storedPtrs.clear();
                 loop->hasCall = false;
                 for (size_t b : loop->blocks)
@@ -222,6 +240,7 @@ namespace ME
                 std::function<bool(Instruction*)>  tryHoist;
 
                 auto isDirectScalarPtr = [&](Operand* ptr) -> bool {
+                    // 只有直接指向标量 alloca/global 的指针才允许 load 外提。
                     if (!ptr) return false;
                     if (ptr->getType() == OperandType::GLOBAL) return true;
                     if (ptr->getType() != OperandType::REG) return false;
@@ -233,6 +252,8 @@ namespace ME
                 };
 
                 isInvariant = [&](Operand* op) -> bool {
+                    // 操作数是立即数/全局量则不变；若由循环内指令定义，
+                    // 则递归尝试把那条指令也提出来。
                     if (!op) return true;
                     if (op->getType() != OperandType::REG) return true;
 
@@ -250,6 +271,8 @@ namespace ME
                 };
 
                 tryHoist = [&](Instruction* inst) -> bool {
+                    // 先排除不能外提的指令和循环内不安全的 load/除法，
+                    // 再检查所有操作数是否不变，最后真正移动到 preheader。
                     if (!inst || hoisted.count(inst)) return true;
                     if (visiting.count(inst)) return false;
 
@@ -299,7 +322,8 @@ namespace ME
                     }
                     visiting.erase(inst);
 
-                    // 从原块摘下，插到 preheader 的 terminator 之前
+                    // 真正移动：从原块摘下，插到 preheader 的 terminator 之前。
+                    // 插入后更新 instBlock/defBlock，便于后续指令引用这个新位置。
                     auto* srcBlock = cfg->id2block[bit->second];
                     auto  sit      = std::find(srcBlock->insts.begin(), srcBlock->insts.end(), inst);
                     if (sit == srcBlock->insts.end()) return true;

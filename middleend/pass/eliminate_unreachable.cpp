@@ -10,6 +10,9 @@
 
 namespace ME
 {
+    // 目的：删除不可达基本块，以及可达块中 terminator 之后的残留指令。
+    // 流程：先用框架 CFG 做可达性分析，再逐块截断 terminator 之后的指令，
+    //       最后失效分析缓存，避免后续 Pass 读到旧 CFG。
     void EliminateUnreachablePass::runOnFunction(Function& function)
     {
         // 触发 CFG 分析。CFG::build 会从入口块 DFS，并把不可达基本块
@@ -22,6 +25,7 @@ namespace ME
         {
             (void)blockId;
 
+            // kept 保存“到 terminator 为止”的指令；terminated 之后全部丢弃。
             bool                     terminated = false;
             std::deque<Instruction*> kept;
 

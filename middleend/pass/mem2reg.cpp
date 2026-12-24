@@ -2,6 +2,7 @@
 #include <middleend/pass/util.h>
 #include <middleend/pass/analysis/analysis_manager.h>
 #include <middleend/pass/analysis/cfg.h>
+#include <middleend/pass/analysis/dominfo.h>
 #include <middleend/module/ir_block.h>
 #include <middleend/module/ir_function.h>
 #include <middleend/module/ir_instruction.h>
@@ -15,6 +16,8 @@ namespace ME
 {
     namespace
     {
+        // 用来描述一个标量 alloca 在简单 mem2reg 中的访问情况：
+        // 是否只在一个块内访问、是否跨块、首次访问是否为 store、是否可提升。
         struct AllocaAccessInfo
         {
             Block* accessBlock        = nullptr;
@@ -152,159 +155,14 @@ namespace ME
             }
         }
 
-        struct DominatorInfo
-        {
-            std::unordered_map<size_t, size_t>                 idom;
-            std::unordered_map<size_t, std::vector<size_t>>    children;
-            std::unordered_map<size_t, std::unordered_set<size_t>> frontier;
-
-            bool strictlyDominates(size_t a, size_t b) const
-            {
-                if (a == b) return false;
-
-                size_t cur = b;
-                while (cur != 0)
-                {
-                    auto it = idom.find(cur);
-                    if (it == idom.end()) return false;
-
-                    cur = it->second;
-                    if (cur == a) return true;
-                }
-
-                return a == 0;
-            }
-        };
-
-        // DomInfo 的 DomAnalyzer 实现目前包含 TODO，不可直接调用；
-        // 这里基于 CFG 的边自行计算 idom 与支配边界。
-        DominatorInfo computeDominatorInfo(const Analysis::CFG& cfg)
-        {
-            DominatorInfo info;
-
-            std::unordered_set<size_t> reachable;
-            for (auto& [blockId, block] : cfg.id2block)
-                if (block) reachable.insert(blockId);
-
-            if (reachable.find(0) == reachable.end()) return info;
-
-            const size_t n = cfg.G_id.size();
-
-            // 迭代 DFS 求逆后序（RPO），避免大函数上的深递归
-            std::vector<size_t> post;
-            std::vector<char>   seen(n, 0);
-            std::vector<std::pair<size_t, size_t>> st;
-            seen[0] = 1;
-            st.push_back({0, 0});
-            while (!st.empty())
-            {
-                size_t u = st.back().first;
-                size_t i = st.back().second;
-                if (i < cfg.G_id[u].size())
-                {
-                    size_t v = cfg.G_id[u][i];
-                    st.back().second++;
-                    if (v < n && reachable.count(v) && !seen[v])
-                    {
-                        seen[v] = 1;
-                        st.push_back({v, 0});
-                    }
-                }
-                else
-                {
-                    post.push_back(u);
-                    st.pop_back();
-                }
-            }
-
-            std::vector<size_t> rpo(post.rbegin(), post.rend());
-            std::vector<int>    rpoNum(n, -1);
-            for (size_t i = 0; i < rpo.size(); ++i) rpoNum[rpo[i]] = static_cast<int>(i);
-
-            // Cooper 迭代求直接支配者
-            std::vector<int> idom(n, -1);
-            idom[0] = 0;
-
-            auto intersect = [&](int a, int b) {
-                while (a != b)
-                {
-                    while (rpoNum[a] > rpoNum[b]) a = idom[a];
-                    while (rpoNum[b] > rpoNum[a]) b = idom[b];
-                }
-                return a;
-            };
-
-            bool changed = true;
-            while (changed)
-            {
-                changed = false;
-                for (size_t i = 1; i < rpo.size(); ++i)
-                {
-                    int b        = static_cast<int>(rpo[i]);
-                    int newIdom  = -1;
-                    for (size_t p : cfg.invG_id[b])
-                    {
-                        if (p >= n || !reachable.count(p)) continue;
-                        if (idom[p] == -1) continue;
-                        if (newIdom == -1)
-                            newIdom = static_cast<int>(p);
-                        else
-                            newIdom = intersect(static_cast<int>(p), newIdom);
-                    }
-                    if (newIdom != -1 && idom[b] != newIdom)
-                    {
-                        idom[b] = newIdom;
-                        changed = true;
-                    }
-                }
-            }
-
-            for (size_t b : reachable)
-            {
-                if (b == 0)
-                    info.idom[b] = 0;
-                else
-                    info.idom[b] = idom[b] < 0 ? static_cast<size_t>(0) : static_cast<size_t>(idom[b]);
-            }
-
-            for (size_t b : reachable)
-            {
-                if (b == 0) continue;
-                info.children[info.idom[b]].push_back(b);
-            }
-
-            // 支配边界：对多前驱块，沿每个前驱的 idom 链走到 idom[b]
-            for (size_t b : reachable)
-            {
-                if (b == 0) continue;
-
-                std::vector<size_t>        preds;
-                std::unordered_set<size_t> seenPred;
-                for (size_t p : cfg.invG_id[b])
-                {
-                    if (p >= n || !reachable.count(p)) continue;
-                    if (seenPred.insert(p).second) preds.push_back(p);
-                }
-                if (preds.size() < 2) continue;
-
-                for (size_t p : preds)
-                {
-                    size_t runner = p;
-                    while (runner != info.idom[b])
-                    {
-                        info.frontier[runner].insert(b);
-                        if (runner == 0) break;
-                        auto it = info.idom.find(runner);
-                        if (it == info.idom.end()) break;
-                        runner = it->second;
-                    }
-                }
-            }
-
-            return info;
-        }
-
-        bool renameBlock(size_t blockId, const Analysis::CFG& cfg, const DominatorInfo& domInfo,
+        // 目的：沿支配树递归完成一个 alloca 的变量重命名。
+        // 流程：
+        //   1. 进入块时，如果该块有 phi，把 phi 结果压栈；
+        //   2. 遇到 load：用栈顶当前值替换 load 结果；
+        //   3. 遇到 store：把 store 的值压栈；
+        //   4. 为后继块中的 phi 填写当前块的 incoming 值；
+        //   5. 沿支配树处理孩子，离开块时弹出本块压入的值。
+        bool renameBlock(size_t blockId, const Analysis::CFG& cfg, const Analysis::DomInfo& domInfo,
             const std::unordered_map<size_t, PhiInst*>& phiAt, Operand* allocaRes, std::vector<Operand*>& stack,
             std::unordered_map<Operand*, Operand*>& replacements)
         {
@@ -359,10 +217,10 @@ namespace ME
                 successorPhi->second->addIncoming(resolveLoad(stack.back(), replacements), getLabelOperand(blockId));
             }
 
-            auto childrenIt = domInfo.children.find(blockId);
-            if (childrenIt != domInfo.children.end())
+            const auto& domTree = domInfo.getDomTree();
+            if (blockId < domTree.size())
             {
-                for (size_t child : childrenIt->second)
+                for (size_t child : domTree[blockId])
                 {
                     if (!renameBlock(
                             child, cfg, domInfo, phiAt, allocaRes, stack, replacements))
@@ -374,7 +232,10 @@ namespace ME
             return true;
         }
 
-        bool promoteAllocaFull(Function& function, const Analysis::CFG& cfg, const DominatorInfo& domInfo,
+        // 目的：完整提升一个跨块标量 alloca。
+        // 流程：从所有 store 所在块出发，在支配边界链上插入 phi；
+        //       然后沿支配树调用 renameBlock，最后删除原 alloca/load/store。
+        bool promoteAllocaFull(Function& function, const Analysis::CFG& cfg, const Analysis::DomInfo& domInfo,
             const std::unordered_set<size_t>& definitionBlocks, Operand* allocaRes, DataType dataType)
         {
             std::unordered_map<size_t, PhiInst*>            phiAt;
@@ -389,10 +250,10 @@ namespace ME
                 size_t blockId = worklist.back();
                 worklist.pop_back();
 
-                auto frontierIt = domInfo.frontier.find(blockId);
-                if (frontierIt == domInfo.frontier.end()) continue;
+                const auto& frontier = domInfo.getDomFrontier();
+                if (blockId >= frontier.size()) continue;
 
-                for (size_t phiBlockId : frontierIt->second)
+                for (size_t phiBlockId : frontier[blockId])
                 {
                     if (!hasPhi.insert(phiBlockId).second) continue;
 
@@ -538,7 +399,9 @@ namespace ME
             return changed;
         }
 
-        // B2 的块内快速路径：只处理所有访问都在同一块、首次访问为 store 的标量 alloca。
+        // 目的：B2 的块内快速路径。
+        // 只处理所有访问都在同一个基本块、第一次访问是 store 的标量 alloca；
+        // 不跨块、不插 phi，直接维护块内当前值并替换 load。
         void runBlockLocalMem2Reg(Function& function)
         {
             std::unordered_map<Operand*, AllocaAccessInfo> allocas;
@@ -744,7 +607,9 @@ namespace ME
             if (changed) Analysis::AM.invalidate(function);
         }
 
-        // B3 的完整 mem2reg：处理跨块标量 alloca，使用支配边界、phi 插入和支配树重命名。
+        // 目的：B3 的完整 mem2reg。
+        // 处理跨块标量 alloca：先用 DomInfo 的支配边界插 phi，
+        // 再沿支配树重命名，最后把 alloca/load/store 删除。
         void runFullMem2Reg(Function& function)
         {
             bool hasScalarAlloca = false;
@@ -810,14 +675,22 @@ namespace ME
                 return;
             }
 
-            DominatorInfo domInfo = computeDominatorInfo(*cfg);
-            if (domInfo.idom.find(0) == domInfo.idom.end())
+            // 统一从 DomInfo 获取支配树，不再在 Pass 内单独计算。
+            auto* domInfoPtr = Analysis::AM.get<Analysis::DomInfo>(function);
+            if (!domInfoPtr)
+            {
+                if (changed) Analysis::AM.invalidate(function);
+                return;
+            }
+            const auto& domInfo = *domInfoPtr;
+            const auto& immDom  = domInfo.getImmDom();
+            if (immDom.empty() || immDom[0] != 0)
             {
                 if (changed) Analysis::AM.invalidate(function);
                 return;
             }
 
-            // 收集每个 alloca 的所有 store 所在块（Defs）。
+            // 收集每个 alloca 的所有 store 所在块（Defs），作为 phi 插入的起点。
             std::unordered_map<Operand*, std::unordered_set<size_t>> storeBlocks;
             for (auto& [result, alloca] : scalarAllocas) storeBlocks.emplace(result, std::unordered_set<size_t>{});
 
@@ -837,6 +710,19 @@ namespace ME
 
             // 未初始化 load 检查：每个 load 都必须有同块更早的 store，
             // 或者位于一个严格支配该 load 所在块的 store 块之后。
+            // DomInfo 提供 idom 向量：沿 idom 链判断 a 是否严格支配 b。
+            auto strictlyDominates = [&](size_t a, size_t b) {
+                if (a == b) return false;
+                size_t cur = b;
+                while (cur != 0)
+                {
+                    if (cur >= immDom.size()) return false;
+                    cur = static_cast<size_t>(immDom[cur]);
+                    if (cur == a) return true;
+                }
+                return a == 0;
+            };
+
             std::unordered_set<Operand*> promotable;
             for (auto& [result, alloca] : scalarAllocas) promotable.insert(result);
 
@@ -870,7 +756,7 @@ namespace ME
                         {
                             for (size_t storeBlockId : storeIt->second)
                             {
-                                if (domInfo.strictlyDominates(storeBlockId, blockId))
+                                if (strictlyDominates(storeBlockId, blockId))
                                 {
                                     initialized = true;
                                     break;
@@ -901,6 +787,7 @@ namespace ME
         }
     }  // namespace
 
+    // 目的：Mem2RegPass 的入口，先走块内快速路径，再走完整跨块路径。
     void Mem2RegPass::runOnFunction(Function& function)
     {
         runBlockLocalMem2Reg(function);

@@ -338,24 +338,30 @@ int main(int argc, char** argv)
             ME::UnifyReturnPass unifyReturnPass;
             unifyReturnPass.runOnModule(m);
 
+            // 控制流清理：删除不可达块和终结指令后的残留指令。
             ME::EliminateUnreachablePass eliminateUnreachablePass;
             eliminateUnreachablePass.runOnModule(m);
 
+            // 删除没有 load 的标量 alloca，为 mem2reg 减少工作量。
             ME::DCEPass dcePass;
             dcePass.runOnModule(m);
 
+            // SSA 转换：把 alloca/load/store 提升成寄存器，并在汇合处插入 phi。
             ME::Mem2RegPass mem2RegPass;
             mem2RegPass.runOnModule(m);
 
+            // 在 SSA 形式上做块内冗余消除、全局值编号/代码移动和死代码清理。
             ME::FREBasicBlockPass frePass;
             frePass.runOnModule(m);
 
             ME::GVNGCMpass gvnGcmPass;
             gvnGcmPass.runOnModule(m);
 
+            // 删除 FRE/GVN 之后产生的新死代码。
             ME::ADCEPass adcePass;
             adcePass.runOnModule(m);
 
+            // 最后把循环不变量移到 preheader。
             ME::LICMPass licmPass;
             licmPass.runOnModule(m);
         }

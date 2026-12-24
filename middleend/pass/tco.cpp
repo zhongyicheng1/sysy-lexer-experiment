@@ -17,12 +17,16 @@ namespace ME
 {
     namespace
     {
+        // 目的：判断一个操作数是不是指定 blockId 对应的标签。
+        // 用于检查“块是否跳到入口块”“phi 的 incoming 是否来自入口块”。
         bool isLabelId(Operand* op, size_t id)
         {
             return op && op->getType() == OperandType::LABEL &&
                    static_cast<LabelOperand*>(op)->lnum == id;
         }
 
+        // 目的：判断一个块的 terminator 是否可能跳到指定块 id。
+        // 只看最后一条终结指令：无条件 br 看 target，条件 br 看 true/false 两个目标。
         bool blockBranchesTo(const Block* block, size_t id)
         {
             if (!block || block->insts.empty()) return false;
@@ -38,6 +42,14 @@ namespace ME
         }
     }  // namespace
 
+    // 目的：把自递归的尾调用改写成循环。
+    // 流程：
+    //   1. 检查入口块形态，并找到每个形参对应的 alloca；
+    //   2. 找出“调用自身 + 紧跟 ret”且结果只被 ret 使用的调用；
+    //   3. 入口块保留 alloca 和形参初始化，函数主体移到新的循环头；
+    //   4. 每个尾调用改成“把新实参写回形参 alloca，再跳回循环头”。
+    // 注意：本 Pass 应在 UnifyReturn 之前运行，否则多个 ret 会被合并成 phi，
+    //       尾调用后紧跟 ret 的形状就不存在了。
     void TCOPass::runOnFunction(Function& function)
     {
         if (!function.funcDef || function.funcDef->argRegs.empty()) return;
@@ -68,7 +80,8 @@ namespace ME
             }
         }
 
-        // 找每个形参对应的 alloca：入口块中 store <argReg>, <allocaPtr>
+        // 找每个形参对应的 alloca：入口块中 store <argReg>, <allocaPtr>。
+        // allocaByRes 先建立“alloca 结果 -> alloca 指令”，再从 store 反查。
         std::map<Operand*, AllocaInst*> allocaByRes;
         for (auto* inst : entry->insts)
             if (inst->opcode == Operator::ALLOCA)
@@ -96,7 +109,8 @@ namespace ME
         for (auto* a : paramAllocas)
             if (!a) return;  // 形参没有落地 alloca（可能已 mem2reg），不处理
 
-        // 找尾调用：自递归调用，且紧接着就是 ret，ret 值就是调用结果
+        // 找尾调用：自递归调用，且紧接着就是 ret，ret 值就是调用结果。
+        // buildUseMap 用来确认调用结果只被这个 ret 使用，避免误改非尾调用。
         UseMap uses;
         buildUseMap(function, uses);
 
@@ -129,7 +143,8 @@ namespace ME
 
         if (tailCalls.empty()) return;
 
-        // 入口块保留：alloca、参数初始化 store；其余（函数体）移到新的循环头
+        // 入口块保留：alloca、参数初始化 store；其余（函数体）移到新的循环头。
+        // 新循环头就是“下一次递归调用”要重新执行的函数体入口。
         Block* header = function.createBlock();
 
         std::deque<Instruction*> entryKept;
@@ -166,7 +181,8 @@ namespace ME
         // 入口块无条件进入循环头
         entry->insts.push_back(new BrUncondInst(getLabelOperand(header->blockId)));
 
-        // 改写每个尾调用：把实参写回形参 alloca，再跳回循环头
+        // 改写每个尾调用：把实参写回形参 alloca，再跳回循环头。
+        // 这样不再产生新的函数调用栈帧，而是复用当前栈帧的变量。
         for (auto& [id, block] : function.blocks)
         {
             (void)id;

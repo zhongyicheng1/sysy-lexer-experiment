@@ -11,9 +11,12 @@
 
 namespace ME
 {
+    // 目的：跨基本块删除没有副作用、结果也没有被使用的纯指令。
+    // 流程：先建立“结果 -> 定义指令”的表；从 store/call/ret/br 等活跃根出发，
+    //       沿操作数反向标记所有仍然活跃的定义；最后删除未标记的指令。
     void ADCEPass::runOnFunction(Function& function)
     {
-        // 结果操作数 -> 定义它的指令
+        // 第一步：结果操作数 -> 定义它的指令，供反向追溯使用。
         std::map<Operand*, Instruction*> defs;
         for (auto& [blockId, block] : function.blocks)
         {
@@ -58,6 +61,7 @@ namespace ME
             }
         }
 
+        // 第二步：活跃集合和反向标记 worklist。
         std::set<Instruction*> live;
         std::vector<Instruction*> worklist;
 
@@ -66,6 +70,7 @@ namespace ME
             if (live.insert(inst).second) worklist.push_back(inst);
         };
 
+        // 活跃根：有副作用的指令不能因为结果没人用就删除。
         for (auto& [blockId, block] : function.blocks)
         {
             (void)blockId;
@@ -73,6 +78,8 @@ namespace ME
                 if (hasSideEffect(inst)) markLive(inst);
         }
 
+        // 从活跃指令反向追踪：它使用的操作数如果由某条指令定义，
+        // 那么那条定义指令也必须保持活跃。
         while (!worklist.empty())
         {
             Instruction* inst = worklist.back();
@@ -85,6 +92,7 @@ namespace ME
             }
         }
 
+        // 没有被反向标记到的指令就是死代码。
         std::set<Instruction*> dead;
         for (auto& [blockId, block] : function.blocks)
         {
@@ -93,6 +101,7 @@ namespace ME
                 if (!live.count(inst)) dead.insert(inst);
         }
 
+        // 批量删除，避免在遍历 deque 时直接删除元素。
         eraseInstructions(function, dead);
     }
 }  // namespace ME

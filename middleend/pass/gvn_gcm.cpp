@@ -2,6 +2,7 @@
 
 #include <middleend/pass/analysis/analysis_manager.h>
 #include <middleend/pass/analysis/cfg.h>
+#include <middleend/pass/analysis/dominfo.h>
 #include <middleend/pass/util/use_def.h>
 #include <middleend/module/ir_function.h>
 #include <middleend/module/ir_block.h>
@@ -21,6 +22,8 @@ namespace ME
 {
     namespace
     {
+        // 目的：取指令定义的结果操作数。
+        // GCM 需要知道一条指令的结果被哪些地方使用，这个函数用于建表。
         Operand* resultOf(Instruction* inst)
         {
             switch (inst->opcode)
@@ -53,8 +56,11 @@ namespace ME
             }
         }
 
+        // 目的：把操作数转成字符串，参与表达式 key 的构造。
         std::string opKey(Operand* op) { return op ? op->toString() : "null"; }
 
+        // 目的：为一条纯标量表达式生成全局唯一的规范化 key。
+        // 包含 opcode、类型、比较条件，并对交换律运算排序操作数。
         std::string makeExprKey(Instruction* inst)
         {
             std::string key = std::to_string(static_cast<int>(inst->opcode)) + "|";
@@ -141,6 +147,8 @@ namespace ME
             return key;
         }
 
+        // 目的：判断指令是否是可安全移动/复用的纯标量表达式。
+        // 这里不包含 load/store/call，避免把内存副作用带进 GVN 表。
         bool isPureScalar(Instruction* inst)
         {
             switch (inst->opcode)
@@ -169,6 +177,8 @@ namespace ME
             }
         }
 
+        // 目的：判断指令能否做 GCM 外提。
+        // 除法和取余可能因除零产生 trap/异常，当前实现不做跨分支推测提升。
         bool safeToHoist(Instruction* inst)
         {
             if (!isPureScalar(inst)) return false;
@@ -177,108 +187,70 @@ namespace ME
         }
     }  // namespace
 
+    // 目的：在支配树范围内做 GVN，并把重复的纯标量表达式提升到公共支配块。
+    // 流程：
+    //   1. 使用 DomInfo 提供的 idom/dom_tree，并计算支配树深度；
+    //   2. 沿支配树做带作用域的 GVN，复用支配范围内已有表达式；
+    //   3. 将重复表达式的定义提升到各组定义块的 LCA；
+    //   4. 多轮迭代，直到没有新的可合并/可提升表达式。
+    // 注意：当前只处理标量纯表达式，不处理 load/store 等内存操作。
     void GVNGCMpass::runOnFunction(Function& function)
     {
         auto* cfg = Analysis::AM.get<Analysis::CFG>(function);
         const size_t n = cfg->G_id.size();
         if (n == 0) return;
 
-        // ---------- RPO（逆后序） ----------
-        std::vector<int> postorder;
-        std::vector<int> state(n, 0);
-        std::vector<size_t> nextEdge(n, 0);
-        std::vector<int> stack;
-        stack.push_back(0);
-        state[0] = 1;
+        // 第一步：统一使用 DomInfo，避免在 GVN/GCM 内重复实现支配树。
+        auto* domInfo = Analysis::AM.get<Analysis::DomInfo>(function);
+        if (!domInfo) return;
 
-        while (!stack.empty())
+        const auto& idom     = domInfo->getImmDom();
+        const auto& domTree  = domInfo->getDomTree();
+        if (idom.empty() || idom[0] != 0) return;
+
+        // 由支配树计算深度，供 LCA 使用：根为入口 Block0。
+        std::vector<int> domDepth(n, 0);
+        std::vector<char> depthSeen(n, 0);
+        std::vector<int> depthStack;
+        depthSeen[0] = 1;
+        depthStack.push_back(0);
+        while (!depthStack.empty())
         {
-            int u = stack.back();
-            if (nextEdge[u] < cfg->G_id[u].size())
+            int u = depthStack.back();
+            depthStack.pop_back();
+            if (u < 0 || static_cast<size_t>(u) >= domTree.size()) continue;
+            for (int child : domTree[u])
             {
-                int v = cfg->G_id[u][nextEdge[u]++];
-                if (v < 0 || static_cast<size_t>(v) >= n) continue;
-                if (!cfg->id2block.count(static_cast<size_t>(v))) continue;
-                if (state[v] == 0)
-                {
-                    state[v] = 1;
-                    stack.push_back(v);
-                }
-            }
-            else
-            {
-                state[u] = 2;
-                postorder.push_back(u);
-                stack.pop_back();
+                if (child < 0 || static_cast<size_t>(child) >= n) continue;
+                if (depthSeen[child]) continue;
+                depthSeen[child] = 1;
+                domDepth[child] = domDepth[u] + 1;
+                depthStack.push_back(child);
             }
         }
 
-        std::vector<int> rpo(postorder.rbegin(), postorder.rend());
-        std::vector<int> rpoNum(n, -1);
-        for (size_t i = 0; i < rpo.size(); ++i) rpoNum[rpo[i]] = static_cast<int>(i);
-
-        // ---------- Cooper 迭代求直接支配者 ----------
-        std::vector<int> idom(n, -1);
-        if (n > 0) idom[0] = 0;
-
-        auto intersect = [&](int a, int b) {
-            while (a != b)
-            {
-                while (rpoNum[a] > rpoNum[b]) a = idom[a];
-                while (rpoNum[b] > rpoNum[a]) b = idom[b];
-            }
-            return a;
-        };
-
-        bool changed = true;
-        while (changed)
-        {
-            changed = false;
-            for (size_t i = 1; i < rpo.size(); ++i)
-            {
-                int b = rpo[i];
-                int newIdom = -1;
-                for (int p : cfg->invG_id[b])
-                {
-                    if (p < 0 || static_cast<size_t>(p) >= n) continue;
-                    if (idom[p] == -1) continue;
-                    if (newIdom == -1)
-                        newIdom = p;
-                    else
-                        newIdom = intersect(p, newIdom);
-                }
-                if (newIdom != -1 && idom[b] != newIdom)
-                {
-                    idom[b] = newIdom;
-                    changed = true;
-                }
-            }
-        }
-
-        std::vector<std::vector<int>> domChildren(n);
-        for (size_t i = 1; i < rpo.size(); ++i)
-        {
-            int b = rpo[i];
-            if (idom[b] >= 0 && idom[b] != b) domChildren[idom[b]].push_back(b);
-        }
-
+        // 判断 a 是否支配 b：沿 b 的 idom 链向上走，直到碰到 a 或根。
         auto dominates = [&](int a, int b) -> bool {
             if (a < 0 || b < 0) return false;
             while (b != -1)
             {
                 if (b == a) return true;
-                if (b == 0) break;
-                b = idom[b];
+                if (static_cast<size_t>(b) >= idom.size()) return false;
+                int next = idom[b];
+                if (next == b) break;
+                b = next;
             }
             return false;
         };
 
-        // ---------- 1. 支配树作用域内的 GVN ----------
+        // 第二步：支配树作用域内的 GVN。
+        // table 是当前支配路径上可用的表达式，undo 记录进入本块时新增的项，
+        // 离开块时撤销，保证表达式只在支配范围内复用。
         std::map<std::string, Operand*> table;
         std::vector<std::string>        undo;
         std::set<Instruction*>          dead;
 
-        // 迭代版支配树 DFS，避免深递归
+        // 迭代版支配树 DFS，避免深递归。
         std::vector<std::pair<int, int>> st;
         std::vector<size_t>              marks(n, 0);
         st.push_back({0, 0});
@@ -317,9 +289,12 @@ namespace ME
                 }
 
                 st.push_back({id, 1});
-                auto& children = domChildren[id];
-                for (auto it = children.rbegin(); it != children.rend(); ++it)
-                    st.push_back({*it, 0});
+                if (static_cast<size_t>(id) < domTree.size())
+                {
+                    const auto& children = domTree[id];
+                    for (auto it = children.rbegin(); it != children.rend(); ++it)
+                        st.push_back({*it, 0});
+                }
             }
             else
             {
@@ -354,16 +329,23 @@ namespace ME
             }
         }
 
+        // 第三步：GCM 需要计算多个定义块的最近公共支配块。
+        // 用 domDepth 把两个块提升到同深度，再一起沿 idom 向上直到相等。
         auto lca = [&](int a, int b) {
             if (a < 0 || b < 0) return a < 0 ? b : a;
             while (a != b)
             {
-                while (rpoNum[a] > rpoNum[b]) a = idom[a];
-                while (rpoNum[b] > rpoNum[a]) b = idom[b];
+                while (domDepth[a] > domDepth[b]) a = idom[a];
+                while (domDepth[b] > domDepth[a]) b = idom[b];
+                if (a == b) break;
+                a = idom[a];
+                b = idom[b];
             }
             return a;
         };
 
+        // 判断指令 inst 的操作数是否都能在 target 块之前/之内使用。
+        // 在 target 内定义的同一块操作数允许移动后放在它的定义之后。
         auto operandsDominate = [&](Instruction* inst, int target) -> bool {
             for (auto* op : getInstructionOperands(inst))
             {
@@ -377,6 +359,7 @@ namespace ME
             return true;
         };
 
+        // 第四步：按表达式 key 分组，找出可以合并/提升的重复表达式。
         std::map<std::string, std::vector<Instruction*>> groups;
         for (auto& [blockId, block] : function.blocks)
         {
@@ -393,15 +376,17 @@ namespace ME
         for (auto& [key, insts] : groups)
         {
             (void)key;
+            // 至少两份相同表达式才需要合并。
             if (insts.size() < 2) continue;
 
+            // 计算所有定义块的最近公共支配块 LCA。
             int l = static_cast<int>(blockOf[insts[0]]);
             for (size_t i = 1; i < insts.size(); ++i)
                 l = lca(l, static_cast<int>(blockOf[insts[i]]));
 
             Instruction* candidate = nullptr;
 
-            // 优先选已经在 LCA 里的那一份
+            // 优先选已经在 LCA 里的那一份，避免无意义的代码移动。
             for (auto* inst : insts)
             {
                 if (static_cast<int>(blockOf[inst]) == l && operandsDominate(inst, l))
@@ -411,7 +396,7 @@ namespace ME
                 }
             }
 
-            // 否则选一个操作数都在 LCA 之前定义的
+            // 否则选一个操作数都在 LCA 之前定义的，作为移动候选。
             if (!candidate)
             {
                 for (auto* inst : insts)
@@ -426,7 +411,8 @@ namespace ME
 
             if (!candidate) continue;
 
-            // 如果候选不在 LCA，移动到 LCA 的 phi 之后
+            // 如果候选不在 LCA，移动到 LCA 的 phi 之后，
+            // 并保证在 LCA 内操作数定义之后插入。
             if (static_cast<int>(blockOf[candidate]) != l)
             {
                 Block* srcBlock = cfg->id2block[blockOf[candidate]];
@@ -462,6 +448,7 @@ namespace ME
                 if (auto* res = resultOf(candidate)) defBlock[res] = static_cast<size_t>(l);
             }
 
+            // 用候选值替换其他分支中的相同表达式结果，并删除重复指令。
             Operand* targetVal = resultOf(candidate);
             for (auto* inst : insts)
             {

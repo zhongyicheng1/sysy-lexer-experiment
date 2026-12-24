@@ -688,12 +688,77 @@ b808373b756ddec6b5233ab7d1b4265b37813797  refs/heads/lab4-opt
 
 ---
 
+## 对话十七：把 mem2reg 和 GVN/GCM 的支配树统一到 DomInfo
+
+**学生：**
+
+现在 mem2reg 里有一套 `DominatorInfo`，GVN/GCM 里又有一套 RPO/idom/dominates/lca，而框架的 `DomInfo` 还没有真正用起来。这样代码重复，答辩时也不好解释。是不是应该把 `DomAnalyzer` 的 TODO 补完，然后两个 Pass 都使用 `DomInfo`？
+
+**AI：**
+
+从架构上看应该这样做。`DomInfo` 已经是框架提供的公共分析接口，理论上只需要实现一次 `DomAnalyzer`，然后：
+
+```text
+mem2reg       -> AM.get<DomInfo> -> 使用 idom/dom_tree/dom_frontier
+GVN/GCM       -> AM.get<DomInfo> -> 使用 idom/dom_tree 计算 LCA
+```
+
+这样比两个 Pass 各自计算一份支配树更清晰，也避免以后两套实现的判定不一致。实现前先做备份，再把改动限制在分析和两个 Pass 内，最后重新跑全量测试。
+
+**学生处理：**
+
+先创建备份分支：
+
+```text
+backup/lab4-opt-before-dom-unify
+```
+
+然后在 `utils/dom_analyser.cpp` 中实现 `DomAnalyzer::build`：
+
+- 先求 CFG 的 RPO；
+- 用 Cooper 迭代法求直接支配者 `idom`；
+- 构建支配树 `dom_tree`；
+- 根据 idom 链计算支配边界 `dom_frontier`；
+- `solve` 中为了兼容多入口构造的虚拟源，在输出前移除，并把真实入口的 `idom` 指向自己。
+
+之后修改两个 Pass：
+
+```text
+mem2reg.cpp:
+  删除 DominatorInfo 和 computeDominatorInfo
+  改用 AM.get<Analysis::DomInfo>
+  phi 插入使用 getDomFrontier()
+  重命名使用 getDomTree()
+  alloca 初始化判断使用 getImmDom()
+
+gvn_gcm.cpp:
+  删除局部 RPO/idom 计算
+  改用 DomInfo 的 getImmDom()/getDomTree()
+  用支配树深度计算 LCA
+```
+
+改完后重新 clean build，并再次运行：
+
+```text
+optimize_test.py：         全部通过
+Basic / Advanced O1/O2：   100 / 100
+ADCE / LICM：              PASS
+TCO / FRE / GVN-GCM：      输出一致，GVN mul 2 → 1
+complex_phi：              alloca=0，phi=23
+张量 -O1：                 TENSOR_O1_MATCH
+```
+
+同时给这次新增和修改的 Pass 补充了函数级、代码块级注释，保留了之前手工添加的 CFG/use-def 注释。
+
+---
+
 ## 工作与 AI 辅助范围
 
 **成员 A：**
 
 - 实现不可达删除、DCE、ADCE、LICM；
 - 实现 TCO、FRE BasicBlock、标量 GVN/GCM；
+- 实现 DomAnalyzer，并让 mem2reg 与 GVN/GCM 统一使用 DomInfo；
 - 接入 `-O1` 流水线；
 - 完成与 B 的 mem2reg 合并、性能修复和回归；
 - 整理各优化的检查方法、测试结果和文档。
