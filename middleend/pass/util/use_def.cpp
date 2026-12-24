@@ -3,6 +3,15 @@
 #include <algorithm>
 #include <deque>
 
+/*
+ * use_def.cpp 提供 Lab4 各优化 Pass 共用的 use-def 基础工具：
+ *   getInstructionOperands：取一条指令使用的操作数；
+ *   buildUseMap：建立“值 -> 使用者”的反向表；
+ *   replaceOperand / replaceAllUses：替换操作数；
+ *   eraseInstructions：批量删除已经标记的指令；
+ *   hasSideEffect：判断指令是否有副作用。
+ * 这里只处理 SSA 值，不把 branch/phi 的 label 当作 SSA 操作数。
+ */
 namespace ME
 {
     std::vector<Operand*> getInstructionOperands(Instruction* inst)//取一条指令的所有“使用操作数”
@@ -139,6 +148,7 @@ namespace ME
             default: break;
         }
 
+        // 返回这条指令收集到的所有 use 操作数。
         return ops;
     }
 
@@ -162,12 +172,14 @@ namespace ME
         {
             case Operator::LOAD:
             {
+                // load 只替换地址 ptr；res 是定义结果，不在这里替换。
                 auto* load = static_cast<LoadInst*>(inst);
                 if (load->ptr == from) load->ptr = to;
                 break;
             }
             case Operator::STORE:
             {
+                // store 同时替换写入值 val 和地址 ptr。
                 auto* store = static_cast<StoreInst*>(inst);
                 if (store->val == from) store->val = to;
                 if (store->ptr == from) store->ptr = to;
@@ -188,6 +200,7 @@ namespace ME
             case Operator::ASHR:
             case Operator::LSHR:
             {
+                // 二元算术指令替换左右操作数，不改结果 res。
                 auto* arith = static_cast<ArithmeticInst*>(inst);
                 if (arith->lhs == from) arith->lhs = to;
                 if (arith->rhs == from) arith->rhs = to;
@@ -195,6 +208,7 @@ namespace ME
             }
             case Operator::ICMP:
             {
+                // 整数比较替换左右操作数。
                 auto* cmp = static_cast<IcmpInst*>(inst);
                 if (cmp->lhs == from) cmp->lhs = to;
                 if (cmp->rhs == from) cmp->rhs = to;
@@ -202,6 +216,7 @@ namespace ME
             }
             case Operator::FCMP:
             {
+                // 浮点比较替换左右操作数。
                 auto* cmp = static_cast<FcmpInst*>(inst);
                 if (cmp->lhs == from) cmp->lhs = to;
                 if (cmp->rhs == from) cmp->rhs = to;
@@ -209,18 +224,21 @@ namespace ME
             }
             case Operator::BR_COND:
             {
+                // 条件跳转只替换条件 cond；true/false 目标是 label，不替换。
                 auto* br = static_cast<BrCondInst*>(inst);
                 if (br->cond == from) br->cond = to;
                 break;
             }
             case Operator::RET:
             {
+                // ret 替换返回值 res；ret 本身没有定义新的寄存器。
                 auto* ret = static_cast<RetInst*>(inst);
                 if (ret->res == from) ret->res = to;
                 break;
             }
             case Operator::CALL:
             {
+                // call 替换所有实参；函数名不是 SSA 值。
                 auto* call = static_cast<CallInst*>(inst);
                 for (auto& [type, arg] : call->args)
                 {
@@ -231,6 +249,7 @@ namespace ME
             }
             case Operator::GETELEMENTPTR:
             {
+                // GEP 替换基地址和所有下标。
                 auto* gep = static_cast<GEPInst*>(inst);
                 if (gep->basePtr == from) gep->basePtr = to;
                 for (auto*& idx : gep->idxs)
@@ -239,6 +258,7 @@ namespace ME
             }
             case Operator::PHI:
             {
+                // phi 只替换 incoming 的值；incoming 的 label 是控制流标签，不替换。
                 auto* phi = static_cast<PhiInst*>(inst);
                 for (auto& [label, value] : phi->incomingVals)
                 {
@@ -249,18 +269,21 @@ namespace ME
             }
             case Operator::ZEXT:
             {
+                // 零扩展：只替换输入 src，结果 dest 是定义。
                 auto* zext = static_cast<ZextInst*>(inst);
                 if (zext->src == from) zext->src = to;
                 break;
             }
             case Operator::SITOFP:
             {
+                // 有符号整数转浮点：替换输入 src。
                 auto* cvt = static_cast<SI2FPInst*>(inst);
                 if (cvt->src == from) cvt->src = to;
                 break;
             }
             case Operator::FPTOSI:
             {
+                // 浮点转有符号整数：替换输入 src。
                 auto* cvt = static_cast<FP2SIInst*>(inst);
                 if (cvt->src == from) cvt->src = to;
                 break;
@@ -269,6 +292,8 @@ namespace ME
         }
     }
 
+    // 目的：遍历整个函数，把所有使用 from 的位置替换成 to。
+    // 只改操作数，不删除定义；原定义如果没人再用，后续可由 ADCE 删除。
     void replaceAllUses(Function& function, Operand* from, Operand* to)
     {
         //from：要替换掉的旧操作数；to：替换成的新操作数。
@@ -282,6 +307,8 @@ namespace ME
         }
     }
 
+    // 目的：批量删除 dead 集合中的指令。
+    // 通过重建 kept 队列避免边遍历边删除导致 deque 迭代器失效。
     void eraseInstructions(Function& function, const std::set<Instruction*>& dead)
     {//批量删除已经标记为无用的指令
         // dead 中的指令必须已经不再被其它指令使用，否则会留下悬空操作数。
@@ -304,6 +331,7 @@ namespace ME
         }
     }
 
+    // 目的：判断指令是否有可见副作用，供 ADCE 等 Pass 识别活跃根。
     bool hasSideEffect(Instruction* inst)
     {
         // 目的：判断一条指令是否有副作用。
