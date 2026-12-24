@@ -15,12 +15,12 @@ namespace ME::Analysis
         func = &function;
         id2block.clear();
 
-        for (auto& [blockId, block] : function.blocks) id2block[blockId] = block;
+        for (auto& [blockId, block] : function.blocks) id2block[blockId] = block;//1. 把 function.blocks 复制到 id2block
 
         if (id2block.empty()) return;
 
         size_t maxBlockId = 0;
-        for (auto& [blockId, block] : id2block) maxBlockId = std::max(maxBlockId, blockId);
+        for (auto& [blockId, block] : id2block) maxBlockId = std::max(maxBlockId, blockId);//2. 找到最大的 blockId
 
         G.clear();
         invG.clear();
@@ -30,19 +30,19 @@ namespace ME::Analysis
         G.resize(maxBlockId + 1);
         invG.resize(maxBlockId + 1);
         G_id.resize(maxBlockId + 1);
-        invG_id.resize(maxBlockId + 1);
+        invG_id.resize(maxBlockId + 1);//根据最大 blockId 建 G、G_id、invG、invG_id对应G后继块的集合，G_ID后继块编号，invG前驱块集合，invG_ID前驱块编号
 
         std::map<size_t, bool> visited;
-        buildFromBlock(0, visited);
+        buildFromBlock(0, visited);//从 block 0 开始 DFS：buildFromBlock(0, visited)
 
         auto blocks_temp = func->blocks;
-        func->blocks.clear();
+        func->blocks.clear();//删掉 visited 中不存在的块
 
         for (auto& [blockId, block] : blocks_temp)
             if (visited[blockId]) func->blocks[blockId] = block;
 
         id2block.clear();
-        for (auto& [blockId, block] : func->blocks) id2block[blockId] = block;
+        for (auto& [blockId, block] : func->blocks) id2block[blockId] = block;//重新建立 id2block
 
         for (size_t i = 0; i <= maxBlockId; ++i)
         {
@@ -62,14 +62,14 @@ namespace ME::Analysis
             edges.erase(
                 std::remove_if(edges.begin(), edges.end(), [&](size_t source_id) { return !visited[source_id]; }),
                 edges.end());
-        }
+        }// 把指向不可达块的边删除
     }
 
     void CFG::buildFromBlock(size_t blockId, std::map<size_t, bool>& visited)
     {
-        if (visited[blockId] || id2block.find(blockId) == id2block.end()) return;
+        if (visited[blockId] || id2block.find(blockId) == id2block.end()) return;// 如果块访问过，直接返回
 
-        visited[blockId]        = true;
+        visited[blockId]        = true;//2. 标记 visited
         ME::Block* currentBlock = id2block[blockId];
 
         Instruction* terminator = nullptr;
@@ -79,11 +79,11 @@ namespace ME::Analysis
 
             terminator = inst;
             break;
-        }
+        }//3. 找到 terminator   找到当前块的 terminator 指令（br cond/br label/ret），如果没有 terminator，直接返回
 
         if (!terminator) return;
 
-        if (terminator->opcode == Operator::BR_COND)
+        if (terminator->opcode == Operator::BR_COND)//如果是 br cond：加入 true/false 两条边，递归，条件跳转两个块，为真块1，为假块2
         {
             BrCondInst* brInst = static_cast<BrCondInst*>(terminator);
 
@@ -116,7 +116,7 @@ namespace ME::Analysis
                 }
             }
         }
-        else if (terminator->opcode == Operator::BR_UNCOND)
+        else if (terminator->opcode == Operator::BR_UNCOND)//5. 如果是 br label：加入目标边，递归，无条件跳转
         {
             BrUncondInst* brInst = static_cast<BrUncondInst*>(terminator);
 
