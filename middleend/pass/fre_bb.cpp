@@ -3,6 +3,7 @@
 #include <middleend/pass/util/use_def.h>
 #include <middleend/pass/util.h>
 #include <middleend/module/ir_function.h>
+#include <middleend/module/ir_module.h>
 #include <middleend/module/ir_block.h>
 #include <middleend/module/ir_instruction.h>
 #include <middleend/module/ir_operand.h>
@@ -179,6 +180,89 @@ namespace ME
         }
     }  // namespace
 
+    // 目的：在整个模块上做保守的函数纯度分析，再逐函数执行块内 FRE。
+    // 纯度判定非常保守：函数内只要出现 STORE 或调用未知/impure 函数，
+    // 就认为它不纯；外部函数（getint/putint 等）不在 module.functions 中，
+    // 因此调用它们也会被视为 impure。
+    // 这样纯函数调用可以参与 CSE，而 impure call 仍清空内存表。
+    void FREBasicBlockPass::runOnModule(Module& module)
+    {
+        std::unordered_map<std::string, bool> pure;
+
+        // 初始假设所有有定义的函数都是纯函数，后面按指令逐步排除。
+        for (auto* function : module.functions)
+        {
+            if (function && function->funcDef)
+                pure[function->funcDef->funcName] = true;
+        }
+
+        bool changed = true;
+        while (changed)
+        {
+            changed = false;
+
+            for (auto* function : module.functions)
+            {
+                if (!function || !function->funcDef) continue;
+
+                const std::string& name = function->funcDef->funcName;
+                auto& state = pure[name];
+                if (!state) continue;
+
+                bool ok = true;
+
+                for (auto& [blockId, block] : function->blocks)
+                {
+                    if (!block) continue;
+
+                    for (Instruction* inst : block->insts)
+                    {
+                        if (!inst) continue;
+
+                        // 任何显式写内存都保守认为有副作用。
+                        if (inst->opcode == Operator::STORE)
+                        {
+                            ok = false;
+                            break;
+                        }
+
+                        // 调用必须指向一个已知且仍然为纯的函数；
+                        // 外部函数或 impure 函数都会使当前函数不纯。
+                        if (inst->opcode == Operator::CALL)
+                        {
+                            auto* call = static_cast<CallInst*>(inst);
+                            auto it = pure.find(call->funcName);
+                            if (it == pure.end() || !it->second)
+                            {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (!ok) break;
+                }
+
+                if (!ok)
+                {
+                    state = false;
+                    changed = true;
+                }
+            }
+        }
+
+        pureFunctions.clear();
+        for (auto& [name, isPure] : pure)
+        {
+            if (isPure) pureFunctions.insert(name);
+        }
+
+        for (auto* function : module.functions)
+        {
+            if (function) runOnFunction(*function);
+        }
+    }
+
     // 目的：在单个基本块内消除重复表达式、重复 load 和重复 store。
     // 流程：
     //   1. 建立结果 -> 定义指令的表，并实现 GEP 基址追溯和 mayAlias；
@@ -245,21 +329,59 @@ namespace ME
             std::map<std::string, Operand*> exprTable;
             // ptr -> (type, value)
             std::map<Operand*, std::pair<DataType, Operand*>> loadTable;
+            // 纯函数调用 key -> 已有调用结果。
+            std::map<std::string, Operand*> callTable;
 
             for (auto* inst : block->insts)
             {
-                // call 可能修改任意内存，因此清空 load 表；
-                // 但纯表达式的 SSA 值不会改变，exprTable 可以保留。
+                // 纯函数调用不修改内存，可以参与调用 CSE；
+                // impure call 可能读写任意内存，保守清空内存/调用表。
                 if (inst->opcode == Operator::CALL)
                 {
-                    // 调用可能读写任意内存
+                    auto* call = static_cast<CallInst*>(inst);
+
+                    if (pureFunctions.find(call->funcName) != pureFunctions.end())
+                    {
+                        // 只对有返回值的纯调用做 CSE。
+                        if (call->res)
+                        {
+                            std::string key =
+                                "call|" + call->funcName + "|" +
+                                std::to_string(static_cast<int>(call->retType));
+
+                            for (auto& arg : call->args)
+                            {
+                                key += "|" + std::to_string(static_cast<int>(arg.first)) +
+                                       ":" + opKey(arg.second);
+                            }
+
+                            auto it = callTable.find(key);
+                            if (it != callTable.end())
+                            {
+                                replacements[call->res] = it->second;
+                                dead.insert(call);
+                            }
+                            else
+                            {
+                                callTable[key] = call->res;
+                            }
+                        }
+                        continue;
+                    }
+
+                    // impure call：可能读/写任意内存。
                     loadTable.clear();
+                    callTable.clear();
                     continue;
                 }
 
                 if (inst->opcode == Operator::STORE)
                 {
                     auto* store = static_cast<StoreInst*>(inst);
+
+                    // 内存被修改后，纯函数调用的结果也可能依赖被修改的内存。
+                    // 保守清空调用表，避免跨 store 复用函数调用结果。
+                    callTable.clear();
 
                     // store 之后，其他别名的 load 都需要失效。
                     // 如果同一地址已经确定为同一个值，则本次 store 是重复写入。
