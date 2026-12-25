@@ -23,6 +23,8 @@
 
 #include <fstream>
 #include <iostream>
+#include <chrono>
+#include <cstdlib>
 #include <iomanip>
 
 /* 如果你简化了框架的实现, 或者解决了框架现存的问题
@@ -332,38 +334,51 @@ int main(int argc, char** argv)
              */
             // 尾递归转循环必须在 UnifyReturn 之前：
             // UnifyReturn 会把多个 ret 合并成 phi，从而破坏“call 后紧跟 ret”的尾调用形状。
+            // LAB4_PASS_TIME 用于验收时打印各 Pass 的耗时，不影响正常编译。
+            const bool timePasses = std::getenv("LAB4_PASS_TIME") != nullptr;
+            auto runPassTimed = [&](const char* name, auto& pass) {
+                auto begin = std::chrono::steady_clock::now();
+                pass.runOnModule(m);
+                auto end = std::chrono::steady_clock::now();
+                if (timePasses)
+                {
+                    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(end - begin).count();
+                    std::cerr << "[pass-time] " << name << ": " << ms << " ms" << std::endl;
+                }
+            };
+
             ME::TCOPass tcoPass;
-            tcoPass.runOnModule(m);
+            runPassTimed("TCO", tcoPass);
 
             ME::UnifyReturnPass unifyReturnPass;
-            unifyReturnPass.runOnModule(m);
+            runPassTimed("UnifyReturn", unifyReturnPass);
 
             // 控制流清理：删除不可达块和终结指令后的残留指令。
             ME::EliminateUnreachablePass eliminateUnreachablePass;
-            eliminateUnreachablePass.runOnModule(m);
+            runPassTimed("EliminateUnreachable", eliminateUnreachablePass);
 
             // 删除没有 load 的标量 alloca，为 mem2reg 减少工作量。
             ME::DCEPass dcePass;
-            dcePass.runOnModule(m);
+            runPassTimed("DCE", dcePass);
 
             // SSA 转换：把 alloca/load/store 提升成寄存器，并在汇合处插入 phi。
             ME::Mem2RegPass mem2RegPass;
-            mem2RegPass.runOnModule(m);
+            runPassTimed("Mem2Reg", mem2RegPass);
 
             // 在 SSA 形式上做块内冗余消除、全局值编号/代码移动和死代码清理。
             ME::FREBasicBlockPass frePass;
-            frePass.runOnModule(m);
+            runPassTimed("FRE", frePass);
 
             ME::GVNGCMpass gvnGcmPass;
-            gvnGcmPass.runOnModule(m);
+            runPassTimed("GVN/GCM", gvnGcmPass);
 
             // 删除 FRE/GVN 之后产生的新死代码。
             ME::ADCEPass adcePass;
-            adcePass.runOnModule(m);
+            runPassTimed("ADCE", adcePass);
 
             // 最后把循环不变量移到 preheader。
             ME::LICMPass licmPass;
-            licmPass.runOnModule(m);
+            runPassTimed("LICM", licmPass);
         }
 
         if (step == "-llvm")

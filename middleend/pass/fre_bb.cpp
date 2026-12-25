@@ -1,6 +1,7 @@
 #include <middleend/pass/fre_bb.h>
 
 #include <middleend/pass/util/use_def.h>
+#include <middleend/pass/util.h>
 #include <middleend/module/ir_function.h>
 #include <middleend/module/ir_block.h>
 #include <middleend/module/ir_instruction.h>
@@ -12,6 +13,8 @@
 #include <map>
 #include <set>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -229,6 +232,11 @@ namespace ME
 
         std::set<Instruction*> dead;
 
+        // 记录结果替换关系，最后一次性应用。
+        // 如果每个重复表达式都立刻 replaceAllUses，会在大型函数上退化为
+        // “重复次数 × 全函数指令数”的扫描，noloadstore 上会非常慢。
+        std::unordered_map<Operand*, Operand*> replacements;
+
         for (auto& [blockId, block] : function.blocks)
         {
             (void)blockId;
@@ -282,7 +290,7 @@ namespace ME
                     // 地址表里已经有同类型值：直接用旧值替换 load。
                     if (it != loadTable.end() && it->second.first == load->dt)
                     {
-                        replaceAllUses(function, load->res, it->second.second);
+                        replacements[load->res] = it->second.second;
                         dead.insert(load);
                         continue;
                     }
@@ -301,7 +309,7 @@ namespace ME
                 if (it != exprTable.end())
                 {
                     // 把当前结果的所有使用改到已有值，并删除当前指令。
-                    replaceAllUses(function, res, it->second);
+                    replacements[res] = it->second;
                     dead.insert(inst);
                 }
                 else
@@ -311,6 +319,34 @@ namespace ME
                 }
             }
         }
+
+        // 在所有块扫描完成后，一次性应用替换关系。
+        // 先解析替换链，避免把旧结果替换成另一个同样会被删除的结果。
+        std::unordered_map<Operand*, Operand*> finalReplacements;
+        for (auto& [from, to] : replacements)
+        {
+            Operand* cur = to;
+            std::unordered_set<Operand*> visited;
+            bool cycle = false;
+
+            while (cur)
+            {
+                auto it = replacements.find(cur);
+                if (it == replacements.end()) break;
+                if (!visited.insert(cur).second)
+                {
+                    cycle = true;
+                    break;
+                }
+                cur = it->second;
+            }
+
+            if (!cycle && cur && cur != from)
+                finalReplacements[from] = cur;
+        }
+
+        if (!finalReplacements.empty())
+            replaceAllUsesInFunction(function, finalReplacements);
 
         // 统一删除被替换的 load、重复 store 和重复表达式。
         eraseInstructions(function, dead);
