@@ -12,6 +12,7 @@ Lab4 优化效果展示脚本（简洁版）。
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import sys
 import tempfile
@@ -61,8 +62,8 @@ def main_ir_only(text: str):
     return text[start : end + 2 if end >= 0 else len(text)]
 
 
-def compile_no_link(src: Path, opt: int, out: Path):
-    res, elapsed = compile_ir(src, out, opt)
+def compile_no_link(src: Path, opt: int, out: Path, env=None):
+    res, elapsed = compile_ir(src, out, opt, env=env)
     if res.returncode != 0:
         raise RuntimeError(f"compile failed: {src.name} -O{opt}")
     return res, elapsed
@@ -273,10 +274,44 @@ def main():
         print(f"    -O1: {run_times[1]:.4f} s")
         if run_times[1] > 0:
             print(f"    -O1 / -O0 = {run_times[1] / run_times[0]:.2f}")
-        demo.require(run_times[1] <= run_times[0],
-                     "LICM 测试中 -O1 运行时间不慢于 -O0")
+            print(f"    节省运行时间比例 = {(1 - run_times[1] / run_times[0]) * 100:.1f}%")
+            print(f"    加速比 = {run_times[0] / run_times[1]:.2f}x")
+
+        # 同一个 O1 流水线，只关闭 LICM，测 LICM 单项的收益。
+        licm_off_ll = tmpdir / "licm_bench_O1_no_licm.ll"
+        licm_off_exe = tmpdir / "licm_bench_O1_no_licm.bin"
+        env_no_licm = os.environ.copy()
+        env_no_licm["LAB4_SKIP_LICM"] = "1"
+        compile_no_link(bench_src, 1, licm_off_ll, env=env_no_licm)
+        link = link_ir(licm_off_ll, licm_off_exe)
+        if link.returncode != 0:
+            raise RuntimeError("licm1 no-LICM link failed")
+        check, _ = run_program(licm_off_exe, bench_in)
+        if check.returncode != 0 or check.stdout.strip() != "-278511294":
+            raise RuntimeError("licm1 no-LICM output mismatch")
+
+        def run_no_licm_once():
+            started = time.perf_counter()
+            r, _ = run_program(licm_off_exe, bench_in)
+            if r.returncode != 0 or r.stdout.strip() != "-278511294":
+                raise RuntimeError("licm1 no-LICM runtime output mismatch")
+            return time.perf_counter() - started
+
+        licm_off_time, _ = median_time(run_no_licm_once, args.repeats)
+        print("  LICM 单项对比（同为 -O1，只跳过 LICM）：")
+        print(f"    开启 LICM: {run_times[1]:.4f} s")
+        print(f"    关闭 LICM: {licm_off_time:.4f} s")
+        print(f"    LICM 节省: {licm_off_time - run_times[1]:+.4f} s")
+
+        demo.require(run_times[1] < run_times[0],
+                     "LICM benchmark: -O1 is faster than -O0")
+        demo.require(run_times[1] < licm_off_time,
+                     "LICM pass itself reduces the benchmark runtime")
         demo.require(compile_times[1] < 10.0,
                      "noloadstore -O1 编译仍低于 optimize_test 的 10 秒限制")
+
+        print("  说明：TCO/FRE/GVN 的小测例运行时间太短，")
+        print("        其运行时间差异在测量噪声内；它们的效果用上面的 IR 指标证明。")
 
         # O1/O2 说明
         print("=" * 70)

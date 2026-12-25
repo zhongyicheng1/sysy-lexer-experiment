@@ -36,7 +36,7 @@ def strip_ansi(text: str) -> str:
     return re.sub(r"\x1b\[[0-9;]*m", "", text)
 
 
-def run_cmd(cmd, *, cwd=ROOT, input_text=None, timeout=60):
+def run_cmd(cmd, *, cwd=ROOT, input_text=None, timeout=60, env=None):
     return subprocess.run(
         cmd,
         cwd=str(cwd),
@@ -44,6 +44,7 @@ def run_cmd(cmd, *, cwd=ROOT, input_text=None, timeout=60):
         text=True,
         capture_output=True,
         timeout=timeout,
+        env=env,
     )
 
 
@@ -66,11 +67,12 @@ class Checker:
             raise RuntimeError(message)
 
 
-def compile_ir(src: Path, out_ll: Path, opt: int, timeout=60):
+def compile_ir(src: Path, out_ll: Path, opt: int, timeout=60, env=None):
     started = time.perf_counter()
     res = run_cmd(
         [str(COMPILER), "-llvm", "-o", str(out_ll), f"-O{opt}", str(src)],
         timeout=timeout,
+        env=env,
     )
     return res, time.perf_counter() - started
 

@@ -1,0 +1,19 @@
+int main() {
+    int n = getint();
+    int i = 0;
+    int s = 0;
+
+    while (i < n) {
+        int t;
+        if (i % 2 == 0)
+            t = i * 7 + 1;
+        else
+            t = i * 7 + 1;
+        s = (s + t) % 998244353;
+        i = i + 1;
+    }
+
+    putint(s);
+    putch(10);
+    return 0;
+}

@@ -346,39 +346,52 @@ int main(int argc, char** argv)
                     std::cerr << "[pass-time] " << name << ": " << ms << " ms" << std::endl;
                 }
             };
+            // 以下环境变量仅用于验收/基准对比，默认不设置，不影响正常编译。
+            auto passEnabled = [](const char* envName) {
+                return std::getenv(envName) == nullptr;
+            };
 
             ME::TCOPass tcoPass;
-            runPassTimed("TCO", tcoPass);
+            if (passEnabled("LAB4_SKIP_TCO"))
+                runPassTimed("TCO", tcoPass);
 
             ME::UnifyReturnPass unifyReturnPass;
-            runPassTimed("UnifyReturn", unifyReturnPass);
+            if (passEnabled("LAB4_SKIP_UNIFY"))
+                runPassTimed("UnifyReturn", unifyReturnPass);
 
             // 控制流清理：删除不可达块和终结指令后的残留指令。
             ME::EliminateUnreachablePass eliminateUnreachablePass;
-            runPassTimed("EliminateUnreachable", eliminateUnreachablePass);
+            if (passEnabled("LAB4_SKIP_UNREACHABLE"))
+                runPassTimed("EliminateUnreachable", eliminateUnreachablePass);
 
             // 删除没有 load 的标量 alloca，为 mem2reg 减少工作量。
             ME::DCEPass dcePass;
-            runPassTimed("DCE", dcePass);
+            if (passEnabled("LAB4_SKIP_DCE"))
+                runPassTimed("DCE", dcePass);
 
             // SSA 转换：把 alloca/load/store 提升成寄存器，并在汇合处插入 phi。
             ME::Mem2RegPass mem2RegPass;
-            runPassTimed("Mem2Reg", mem2RegPass);
+            if (passEnabled("LAB4_SKIP_MEM2REG"))
+                runPassTimed("Mem2Reg", mem2RegPass);
 
             // 在 SSA 形式上做块内冗余消除、全局值编号/代码移动和死代码清理。
             ME::FREBasicBlockPass frePass;
-            runPassTimed("FRE", frePass);
+            if (passEnabled("LAB4_SKIP_FRE"))
+                runPassTimed("FRE", frePass);
 
             ME::GVNGCMpass gvnGcmPass;
-            runPassTimed("GVN/GCM", gvnGcmPass);
+            if (passEnabled("LAB4_SKIP_GVN"))
+                runPassTimed("GVN/GCM", gvnGcmPass);
 
             // 删除 FRE/GVN 之后产生的新死代码。
             ME::ADCEPass adcePass;
-            runPassTimed("ADCE", adcePass);
+            if (passEnabled("LAB4_SKIP_ADCE"))
+                runPassTimed("ADCE", adcePass);
 
             // 最后把循环不变量移到 preheader。
             ME::LICMPass licmPass;
-            runPassTimed("LICM", licmPass);
+            if (passEnabled("LAB4_SKIP_LICM"))
+                runPassTimed("LICM", licmPass);
         }
 
         if (step == "-llvm")
