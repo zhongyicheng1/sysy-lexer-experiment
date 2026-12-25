@@ -21,7 +21,7 @@ namespace ME
 
         // CFG 只负责块级可达性；每个块内 terminator 之后还可能残留
         // 指令（例如 return 之后继续生成的语句），这里统一删除。
-        for (auto& [blockId, block] : function.blocks)
+        for (auto& [blockId, block] : function.blocks)// 遍历 CFG 保留下来的可达块。
         {
             (void)blockId;
 
@@ -30,17 +30,18 @@ namespace ME
             std::deque<Instruction*> kept;
 
             for (auto* inst : block->insts)
-            {
+            {// 已经过了第一个 terminator，后面的指令全部删除。
                 if (terminated)
                 {
                     delete inst;
                     continue;
                 }
-
+ // 还没遇到 terminator，说明当前指令属于有效前缀。
                 kept.push_back(inst);
+                // 如果当前指令是 terminator，则从此之后不再保留指令。
                 if (inst->isTerminator()) terminated = true;
             }
-
+// 用新的指令队列替换原来的队列。
             block->insts.swap(kept);
         }
 

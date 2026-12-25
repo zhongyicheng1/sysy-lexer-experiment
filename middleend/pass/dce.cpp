@@ -7,7 +7,17 @@
 
 #include <set>
 #include <vector>
+/*它属于基础 SSA 的 DCE（死代码消除），对应 0.5 分。
 
+更准确地说，它不是“删除所有无用指令”，而是做了一个保守的局部死变量消除：
+
+如果某个标量局部变量只有写、没有任何读，就删除它的 alloca 和所有直接写它的 store。
+删除条件
+标量 alloca
++ 没有 load
++ 没有指针逃逸
+→ 删除 alloca 和直接写它的 store
+*/
 namespace ME
 {
     // 目的：删除没有任何 load 使用的标量 alloca，以及直接写它的 store。
@@ -19,7 +29,7 @@ namespace ME
         UseMap uses;
         buildUseMap(function, uses);
 
-        std::set<Instruction*> dead;
+        std::set<Instruction*> dead;//记录要删除的aloc和store指令
 
         // 逐个扫描 alloca，只考虑 dims 为空的标量 alloca。
         for (auto& [blockId, block] : function.blocks)
