@@ -156,29 +156,3 @@ __同样，如果你没有找到lexer/yacc.h/cpp，这是完全正常的，你�
 - main.cpp ：在编译器主流程中执行你自行设计的优化Pass。
 
 完成实验后，你的编译器生成的中间代码应符合优化后的模式；同时要保证testcase/functional/下原有的测试用例仍然正确。
-
-## Lab4 实现与验收记录（当前分支）
-
-已完成并由 `-O1` 接入的必做优化：
-
-- `EliminateUnreachablePass`：移除不可达块，并删除可达块中终结指令之后的残留指令；
-- `DCEPass`：删除无 load 使用的标量 alloca 及其 store；
-- `Mem2RegPass`：
-  - 简单块内 mem2reg（快速路径）；
-  - 完整 mem2reg：自行实现 idom/支配树/支配边界、Cytron phi 插入和支配树 DFS 变量重命名。
-
-`-O1` 流水线顺序：
-
-```text
-UnifyReturnPass -> EliminateUnreachablePass -> DCEPass -> Mem2RegPass
-```
-
-验收结果：
-
-- `-O0` Basic/Advanced 均 100/100；
-- `optimize_test.py` 中 `eliUnreachablebb` 两个用例通过，`basic_mem2reg` 两个用例通过，`mem2reg/complex_phi` 输出正确且 IR 中出现 phi（23 个），alloca 数为 0；
-- 优化后 IR 的 `llvm-as` 验证通过。
-
-说明：`middleend/pass/analysis/dominfo.{h,cpp}` 底层的 `DomAnalyzer` 目前仍是 TODO，本实现在 `Mem2RegPass` 内等价计算支配树与支配边界，未修改框架分析设施。
-
-本次只完成上述基础必做优化；ADCE、LICM、TCO、GVN 等进阶优化未实现。

@@ -1,0 +1,13 @@
+int add1(int x) { return x + 1; }
+
+int main() {
+    int a = getint();
+    int b = a + 1;
+    int c = a + 1;
+    int d = b + c;
+    int e = add1(a);
+    int f = add1(a);
+    putint(d + e + f);
+    putch(10);
+    return 0;
+}

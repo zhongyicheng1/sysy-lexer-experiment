@@ -1,0 +1,13 @@
+int g = 0;
+
+int readg() { return g; }
+
+int main() {
+    g = 1;
+    int a = readg();
+    g = 2;
+    int b = readg();
+    putint(a + b);
+    putch(10);
+    return 0;
+}

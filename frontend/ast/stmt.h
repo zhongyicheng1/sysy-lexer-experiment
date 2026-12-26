@@ -42,11 +42,13 @@ namespace FE::AST
         Entry*                         entry;
         std::vector<ParamDeclarator*>* params;
         StmtNode*                      body;
+        // 若函数返回张量，记录其形状（由 return 语句推导）
+        std::vector<int>               retDims;
 
       public:
         FuncDeclStmt(Type* retType, Entry* entry, std::vector<ParamDeclarator*>* params, StmtNode* body = nullptr,
             int line_num = -1, int col_num = -1)
-            : StmtNode(line_num, col_num), retType(retType), entry(entry), params(params), body(body)
+            : StmtNode(line_num, col_num), retType(retType), entry(entry), params(params), body(body), retDims()
         {}
         virtual ~FuncDeclStmt() override;
 

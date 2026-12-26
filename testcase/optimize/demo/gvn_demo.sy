@@ -1,0 +1,11 @@
+int main() {
+    int x = getint();
+    int y;
+    if (x > 0)
+        y = 3 * 4 + x;
+    else
+        y = 3 * 4 + 100;
+    putint(y);
+    putch(10);
+    return 0;
+}

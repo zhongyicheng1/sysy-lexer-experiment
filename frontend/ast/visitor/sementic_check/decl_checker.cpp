@@ -71,6 +71,8 @@ namespace FE::AST
         return res;
     }
 
+    // 形参：校验类型/维度，算出它在符号表里的类型，并登记进函数作用域。
+    // 数组形参退化为“元素指针”，只保留后续维；张量形参保留 TensorType + 尾维。
     bool ASTChecker::visit(ParamDeclarator& node)
     {
         if (!node.entry)
@@ -85,8 +87,17 @@ namespace FE::AST
         }
 
         bool     ok   = true;
+        bool     isTensor = isTensorType(node.type);
         VarAttr  attr(node.type, false, 0);
         Type*    exprType = node.type;
+
+        attr.isTensor = isTensor;
+
+        if (isTensor && (!node.dims || node.dims->empty()))
+        {
+            reportError(node, "tensor parameter '" + node.entry->getName() + "' must declare its shape");
+            ok = false;
+        }
 
         if (node.dims && !node.dims->empty())
         {
@@ -124,6 +135,11 @@ namespace FE::AST
                         reportError(*dim, "invalid array parameter dimension");
                         ok = false;
                     }
+                    if (isTensor && value != -1)
+                    {
+                        reportError(*dim, "the first dimension of a tensor parameter must be empty ('[]')");
+                        ok = false;
+                    }
                     continue;
                 }
 
@@ -136,10 +152,21 @@ namespace FE::AST
                 tailDims.push_back(value);
             }
 
-            // 数组形参退化为指向元素的指针
-            attr.type      = TypeFactory::getPtrType(node.type);
-            attr.arrayDims = tailDims;
-            exprType       = attr.type;
+            if (isTensor)
+            {
+                // 张量形参：首维未知，其余维度保留在 arrayDims 中
+                attr.arrayDims     = tailDims;
+                attr.type          = node.type;
+                attr.isTensorParam = true;
+                exprType           = node.type;
+            }
+            else
+            {
+                // 数组形参退化为指向元素的指针
+                attr.type      = TypeFactory::getPtrType(node.type);
+                attr.arrayDims = tailDims;
+                exprType       = attr.type;
+            }
         }
 
         node.attr.val.value.type = exprType;
@@ -149,6 +176,8 @@ namespace FE::AST
         return ok;
     }
 
+    // 变量声明主干：解析维度 -> 登记符号 -> 检查初值 -> 把展平初值写回符号表。
+    // 一条声明可能包含多个声明项（int a, b = 2, c[3]），共用同一个类型。
     bool ASTChecker::visit(VarDeclaration& node)
     {
         if (!node.type)
@@ -182,6 +211,8 @@ namespace FE::AST
 
             VarAttr attr(node.type, node.isConstDecl, 0);
             bool    dimsOk = true;
+            bool    isTensor = isTensorType(node.type);
+            attr.isTensor    = isTensor;
 
             // lval->indices 在声明中表示数组维度，而不是运行期下标
             if (lval->indices)
@@ -219,10 +250,17 @@ namespace FE::AST
                 }
             }
 
+            if (isTensor && attr.arrayDims.empty())
+            {
+                reportError(*declarator, "tensor variable '" + name + "' must declare its shape");
+                dimsOk = false;
+            }
+
             // 声明左值本身也应被标记，供后续阶段使用
             lval->isLval                = true;
             lval->attr.val.isConstexpr  = false;
-            lval->attr.val.value.type   = attr.arrayDims.empty() ? node.type : TypeFactory::getPtrType(node.type);
+            lval->attr.val.value.type   = (attr.arrayDims.empty() || isTensor) ? node.type
+                                                                               : TypeFactory::getPtrType(node.type);
 
             if (!dimsOk) ok = false;
 
@@ -244,7 +282,9 @@ namespace FE::AST
             size_t total = 1;
             for (int dim : attr.arrayDims) total *= static_cast<size_t>(dim);
 
-            std::vector<VarValue> initList(total, zeroValueOf(node.type));
+            Type* elemType = isTensor ? tensorElementType(node.type) : node.type;
+
+            std::vector<VarValue> initList(total, zeroValueOf(elemType));
             bool                  initValid = true;
 
             if (declarator->init)
@@ -252,14 +292,50 @@ namespace FE::AST
                 if (attr.arrayDims.empty())
                 {
                     checkScalarInitializer(
-                        declarator->init, node.type, 0, requireConst, isGlobal, initList, initValid);
+                        declarator->init, elemType, 0, requireConst, isGlobal, initList, initValid);
                 }
                 else
                 {
                     if (dynamic_cast<InitializerList*>(declarator->init))
                     {
-                        checkInitializer(declarator->init, node.type, attr.arrayDims, 0, 0, requireConst, isGlobal,
+                        checkInitializer(declarator->init, elemType, attr.arrayDims, 0, 0, requireConst, isGlobal,
                             initList, initValid);
+                    }
+                    else if (isTensor)
+                    {
+                        // 张量允许用同形状的张量表达式初始化，例如
+                        // tensor int c[4] = a + b * 2;
+                        auto* single = dynamic_cast<Initializer*>(declarator->init);
+                        if (!single || !single->init_val)
+                        {
+                            reportError(*declarator->init, "invalid tensor initializer");
+                            initValid = false;
+                        }
+                        else if (isGlobal)
+                        {
+                            reportError(*declarator->init,
+                                "global tensor must be initialized with a constant initializer list");
+                            initValid = false;
+                        }
+                        else if (!apply(*this, *single->init_val))
+                        {
+                            initValid = false;
+                        }
+                        else
+                        {
+                            Type* initType = single->init_val->attr.val.value.type;
+                            if (!isTensorType(initType) ||
+                                tensorElementType(initType)->getBaseType() != elemType->getBaseType())
+                            {
+                                reportError(*single->init_val, "tensor initializer type does not match");
+                                initValid = false;
+                            }
+                            else if (!sameTensorShape(attr.arrayDims, single->init_val->tensorDims))
+                            {
+                                reportError(*single->init_val, "tensor initializer shape does not match");
+                                initValid = false;
+                            }
+                        }
                     }
                     else
                     {
@@ -283,11 +359,14 @@ namespace FE::AST
         return ok;
     }
 
+    // 往展平数组的 index 位置填一个“标量”初值。
+    // 负责：位置越界、多余花括号、类型必须是标量、全局/const 的常量性、按元素类型存值。
     bool ASTChecker::checkScalarInitializer(FE::AST::InitDecl* init, Type* baseType, size_t index,
         bool requireConst, bool isGlobal, std::vector<VarValue>& initList, bool& ok)
     {
         if (!init) return ok;
 
+        // 展平数组已经填满，还有初始化器 -> 过量
         if (index >= initList.size())
         {
             reportError(*init, "too many initializers");
@@ -295,6 +374,7 @@ namespace FE::AST
             return false;
         }
 
+        // 标量位置遇到 {}：取第一个叶子，多余花括号忽略
         if (auto* list = dynamic_cast<InitializerList*>(init))
         {
             if (!list->init_list || list->init_list->empty()) return ok;
@@ -317,12 +397,14 @@ namespace FE::AST
         }
         if (!single->init_val) return ok;
 
+        // 先检查初始化表达式本身（可能含未定义变量、除零等）
         if (!apply(*this, *single->init_val))
         {
             ok = false;
             return false;
         }
 
+        // 初始化值必须是标量
         Type* actualType = single->init_val->attr.val.value.type;
         if (isVoidType(actualType) || !isScalarType(actualType))
         {
@@ -330,6 +412,7 @@ namespace FE::AST
             ok = false;
             return false;
         }
+        // 目标元素类型必须是数值
         if (!isNumericType(baseType))
         {
             reportError(*single->init_val, "cannot initialize a non-numeric variable with this expression");
@@ -337,6 +420,7 @@ namespace FE::AST
             return false;
         }
 
+        // 全局/const 要求编译期常量
         if (requireConst && !single->init_val->attr.val.isConstexpr)
         {
             reportError(*single->init_val,
@@ -345,6 +429,7 @@ namespace FE::AST
             ok = false;
         }
 
+        // 按目标元素类型存：float -> getFloat，int -> getInt
         const VarValue& value = single->init_val->attr.val.value;
         if (baseType->getBaseType() == Type_t::FLOAT)
             initList[index] = VarValue(value.getFloat());
@@ -354,6 +439,9 @@ namespace FE::AST
         return ok;
     }
 
+    // 初始化列表的核心递归：
+    // dims 是数组形状，depth 是当前处在第几维，baseIndex 是当前聚合体在展平数组里的起点。
+    // 思路：把“嵌套的花括号”映射成“展平数组的区间”，标量叶子按 cursor 顺序填。
     bool ASTChecker::checkInitializer(InitDecl* init, Type* baseType, const std::vector<int>& dims, size_t depth,
         size_t baseIndex, bool requireConst, bool isGlobal, std::vector<VarValue>& initList, bool& ok)
     {
@@ -365,9 +453,12 @@ namespace FE::AST
             return false;
         }
 
+        // 已经到最内层：交给标量初始化处理
         if (dims.empty() || depth >= dims.size())
             return checkScalarInitializer(init, baseType, baseIndex, requireConst, isGlobal, initList, ok);
 
+        // elementSize：当前层一个“子数组”占多少个标量
+        // end：当前聚合体的结束位置（用于判过量）
         size_t elementSize = productOfDims(dims, depth + 1);
         size_t end         = baseIndex + static_cast<size_t>(dims[depth]) * elementSize;
         if (end > initList.size())
@@ -377,24 +468,26 @@ namespace FE::AST
             end = initList.size();
         }
 
+        // 当前是列表：逐个 child 填
         if (auto* list = dynamic_cast<InitializerList*>(init))
         {
             if (!list->init_list) return ok;
 
-            size_t cursor = baseIndex;
+            size_t cursor = baseIndex;  // 下一个可填的标量位置
             for (auto* child : *list->init_list)
             {
                 if (!child) continue;
-                if (cursor >= end)
+                if (cursor >= end)  // 当前聚合体已填满
                 {
                     reportError(*list, "too many initializers");
                     ok = false;
                     break;
                 }
 
+                // 子列表：先对齐到子数组边界，再递归进下一维
                 if (elementSize > 1 && dynamic_cast<InitializerList*>(child))
                 {
-                    size_t element = (cursor - baseIndex) / elementSize;
+                    size_t element = (cursor - baseIndex) / elementSize;  // 第几个子数组
                     if (element >= static_cast<size_t>(dims[depth]))
                     {
                         reportError(*child, "too many initializers");
@@ -405,7 +498,7 @@ namespace FE::AST
                     size_t childBase = baseIndex + element * elementSize;
                     checkInitializer(
                         child, baseType, dims, depth + 1, childBase, requireConst, isGlobal, initList, ok);
-                    cursor = childBase + elementSize;
+                    cursor = childBase + elementSize;  // 跳过整个子数组
                 }
                 else
                 {
@@ -417,8 +510,10 @@ namespace FE::AST
             return ok;
         }
 
+        // 当前是单个值而不是列表
         if (auto* single = dynamic_cast<Initializer*>(init))
         {
+            // 最外层必须是花括号：int a[2] = 1, 2; 非法
             if (depth == 0)
             {
                 reportError(*single, "array initializer must be brace-enclosed");

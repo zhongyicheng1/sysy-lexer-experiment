@@ -7,10 +7,15 @@
 #include <middleend/visitor/codegen/ast_codegen.h>
 #include <middleend/visitor/printer/module_printer.h>
 #include <middleend/module/ir_module.h>
-#include <middleend/pass/dce.h>
-#include <middleend/pass/eliminate_unreachable.h>
-#include <middleend/pass/mem2reg.h>
 #include <middleend/pass/unify_return.h>
+#include <middleend/pass/eliminate_unreachable.h>
+#include <middleend/pass/dce.h>
+#include <middleend/pass/mem2reg.h>
+#include <middleend/pass/tco.h>
+#include <middleend/pass/fre_bb.h>
+#include <middleend/pass/gvn_gcm.h>
+#include <middleend/pass/adce.h>
+#include <middleend/pass/licm.h>
 
 #include <backend/mir/m_module.h>
 #include <backend/target/registry.h>
@@ -18,6 +23,8 @@
 
 #include <fstream>
 #include <iostream>
+#include <chrono>
+#include <cstdlib>
 #include <iomanip>
 
 /* 如果你简化了框架的实现, 或者解决了框架现存的问题
@@ -325,18 +332,66 @@ int main(int argc, char** argv)
              * - 激进死代码消除（基于控制依赖图，需删除死循环）
              * - 难度不低于上述 pass 的其它优化
              */
-            // 下面这个 pass 可以作为参考，主要是示范如何通过cache获取分析pass的结果
+            // 尾递归转循环必须在 UnifyReturn 之前：
+            // UnifyReturn 会把多个 ret 合并成 phi，从而破坏“call 后紧跟 ret”的尾调用形状。
+            // LAB4_PASS_TIME 用于验收时打印各 Pass 的耗时，不影响正常编译。
+            const bool timePasses = std::getenv("LAB4_PASS_TIME") != nullptr;
+            auto runPassTimed = [&](const char* name, auto& pass) {
+                auto begin = std::chrono::steady_clock::now();
+                pass.runOnModule(m);
+                auto end = std::chrono::steady_clock::now();
+                if (timePasses)
+                {
+                    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(end - begin).count();
+                    std::cerr << "[pass-time] " << name << ": " << ms << " ms" << std::endl;
+                }
+            };
+            // 以下环境变量仅用于验收/基准对比，默认不设置，不影响正常编译。
+            auto passEnabled = [](const char* envName) {
+                return std::getenv(envName) == nullptr;
+            };
+
+            ME::TCOPass tcoPass;
+            if (passEnabled("LAB4_SKIP_TCO"))
+                runPassTimed("TCO", tcoPass);
+
             ME::UnifyReturnPass unifyReturnPass;
-            unifyReturnPass.runOnModule(m);
+            if (passEnabled("LAB4_SKIP_UNIFY"))
+                runPassTimed("UnifyReturn", unifyReturnPass);
 
+            // 控制流清理：删除不可达块和终结指令后的残留指令。
             ME::EliminateUnreachablePass eliminateUnreachablePass;
-            eliminateUnreachablePass.runOnModule(m);
+            if (passEnabled("LAB4_SKIP_UNREACHABLE"))
+                runPassTimed("EliminateUnreachable", eliminateUnreachablePass);
 
+            // 删除没有 load 的标量 alloca，为 mem2reg 减少工作量。
             ME::DCEPass dcePass;
-            dcePass.runOnModule(m);
+            if (passEnabled("LAB4_SKIP_DCE"))
+                runPassTimed("DCE", dcePass);
 
+            // SSA 转换：把 alloca/load/store 提升成寄存器，并在汇合处插入 phi。
             ME::Mem2RegPass mem2RegPass;
-            mem2RegPass.runOnModule(m);
+            if (passEnabled("LAB4_SKIP_MEM2REG"))
+                runPassTimed("Mem2Reg", mem2RegPass);
+
+            // 在 SSA 形式上做块内冗余消除、全局值编号/代码移动和死代码清理。
+            ME::FREBasicBlockPass frePass;
+            if (passEnabled("LAB4_SKIP_FRE"))
+                runPassTimed("FRE", frePass);
+
+            ME::GVNGCMpass gvnGcmPass;
+            if (passEnabled("LAB4_SKIP_GVN"))
+                runPassTimed("GVN/GCM", gvnGcmPass);
+
+            // 删除 FRE/GVN 之后产生的新死代码。
+            ME::ADCEPass adcePass;
+            if (passEnabled("LAB4_SKIP_ADCE"))
+                runPassTimed("ADCE", adcePass);
+
+            // 最后把循环不变量移到 preheader。
+            ME::LICMPass licmPass;
+            if (passEnabled("LAB4_SKIP_LICM"))
+                runPassTimed("LICM", licmPass);
         }
 
         if (step == "-llvm")

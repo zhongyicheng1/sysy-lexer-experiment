@@ -4,34 +4,8 @@
 
 namespace ME
 {
-    bool ASTCodeGen::evalScalarInitializer(FE::AST::InitDecl* init, DataType type, FE::AST::VarValue& value)
-    {
-        std::function<bool(FE::AST::InitDecl*, FE::AST::VarValue&)> findFirst;
-        findFirst = [&](FE::AST::InitDecl* decl, FE::AST::VarValue& result) -> bool {
-            if (!decl) return false;
-            if (auto* single = dynamic_cast<FE::AST::Initializer*>(decl))
-                return single->init_val && evalConst(*single->init_val, result);
-            if (auto* list = dynamic_cast<FE::AST::InitializerList*>(decl))
-            {
-                if (!list->init_list) return false;
-                for (auto* child : *list->init_list)
-                {
-                    if (findFirst(child, result)) return true;
-                }
-            }
-            return false;
-        };
-
-        FE::AST::VarValue result;
-        if (!findFirst(init, result)) return false;
-
-        // 常量传播时按声明类型转换，例如 const int x = 2.9 应保存为 2
-        if (type == DataType::F32) value = FE::AST::VarValue(result.getFloat());
-        else if (type == DataType::I32 || type == DataType::I1) value = FE::AST::VarValue(result.getInt());
-        else value = result;
-        return true;
-    }
-
+    // 下面四个节点的语义检查/初始化生成都由 VarDeclaration 统一处理。
+    // 如果单独访问到它们，说明 codegen 的调用路径有问题，直接报错。
     void ASTCodeGen::visit(FE::AST::Initializer& node, Module* m)
     {
         (void)m;
@@ -53,289 +27,125 @@ namespace ME
         ERROR("ParamDeclarator should not appear here, at line %d", node.line_num);
     }
 
+    // 局部变量声明：分配栈空间、清零、按初始化列表生成 store。
     void ASTCodeGen::visit(FE::AST::VarDeclaration& node, Module* m)
     {
-        if (!curFunc)
-        {
-            // 顶层变量声明由 Root 统一处理；这里作为兜底
-            if (curBlock) handleLocalVarDecl(node, m);
-            return;
-        }
-        handleLocalVarDecl(node, m);
-    }
+        if (!node.decls) return;  // 没有声明项
 
-    void ASTCodeGen::handleLocalVarDecl(FE::AST::VarDeclaration& node, Module* m)
-    {
-        if (!node.decls) return;
+        // 元素类型：int -> i32，float -> f32；TensorType 会取到元素类型
+        auto type = convert(node.type);
 
-        DataType base = convert(node.type);
-        if (base == DataType::UNK || base == DataType::VOID) base = DataType::I32;
-
+        // 一条声明可能包含多个变量：int a, b = 2, c[3];
         for (auto* declarator : *node.decls)
         {
-            if (!declarator) continue;
+            auto& lhs = static_cast<FE::AST::LeftValExpr&>(*declarator->lval);
 
-            auto* lval  = dynamic_cast<FE::AST::LeftValExpr*>(declarator->lval);
-            auto* entry = lval ? lval->entry : nullptr;
-            if (!entry) continue;
+            // 从声明左值的 indices 恢复维度：int a[2][3] -> {2,3}
+            FE::AST::VarAttr attr(node.type, node.isConstDecl, 0);
+            attr.isTensor = node.type && node.type->getTypeGroup() == FE::AST::TypeGroup::TENSOR;
+            if (lhs.indices)
+                for (auto* dim : *lhs.indices) attr.arrayDims.push_back(dim->attr.val.getInt());
 
-            std::vector<int> dims;
-            if (lval && lval->indices) dims = evalDims(lval->indices);
+            // 分配栈空间：%reg = alloca [d0 x [d1 x ... x T]]
+            auto reg      = getNewRegId();
+            auto* address = getRegOperand(reg);
+            const auto& dims = attr.arrayDims;
 
-            FE::AST::VarAttr attr(node.type, node.isConstDecl, scopeLevel);
-            attr.arrayDims = dims;
+            // alloca 统一插到入口块最前面：保证支配所有使用，也符合 LLVM 惯例
+            curFunc->getBlock(0)->insertFront(createAllocaInst(type, reg, dims));
 
-            size_t      ptrReg = getNewRegId();
-            AllocaInst* alloca = dims.empty() ? createAllocaInst(base, ptrReg) : createAllocaInst(base, ptrReg, dims);
-            emitAlloca(alloca);
+            // 登记：这个寄存器对应哪个变量、什么类型/维度
+            reg2attr[reg] = attr;
+            name2reg.addSymbol(lhs.entry, reg);
 
-            addLocalVar(entry, attr, ptrReg);
+            // 没有初始化器，声明到此结束
+            if (!declarator->init) continue;
 
-            if (dims.empty())
-            {
-                initializeLocalScalar(ptrReg, base, declarator->init, m);
+            // 行主序步长：dims={2,3} -> stride={6,3,1}
+            // stride[i] 表示第 i 维走一步跨过多少个元素
+            std::vector<size_t> stride(dims.size() + 1, 1);
+            for (size_t i = dims.size(); i > 0; --i) stride[i - 1] = stride[i] * dims[i - 1];
 
-                if (node.isConstDecl && declarator->init)
+            // 把“展平后的第 index 个元素”转成地址：
+            // 标量直接返回 alloca 地址；数组用 GEP 把一维下标拆成多维下标
+            auto element = [&](size_t index) -> Operand* {
+                if (dims.empty()) return address;
+
+                std::vector<Operand*> indices{getImmeI32Operand(0)};  // 先取数组第 0 维
+                for (size_t i = 1; i < stride.size(); ++i)
                 {
-                    FE::AST::VarValue value;
-                    if (evalScalarInitializer(declarator->init, base, value))
-                        constScopes.back()[entry] = value;
+                    indices.push_back(getImmeI32Operand(index / stride[i]));  // 第 i 维下标
+                    index %= stride[i];                                       // 余下部分继续拆
                 }
-            }
-            else
-            {
-                zeroLocalArray(ptrReg, dims);
-                if (declarator->init) initializeLocalArray(ptrReg, attr, declarator->init, base, m);
-            }
-        }
-    }
-
-    void ASTCodeGen::initializeLocalScalar(size_t ptrReg, DataType type, FE::AST::InitDecl* init, Module* m)
-    {
-        Operand* ptr = getRegOperand(ptrReg);
-
-        if (!init)
-        {
-            // 未显式初始化的局部标量置零，保证生成的程序行为确定
-            Operand* zero = (type == DataType::F32) ? static_cast<Operand*>(getImmeF32Operand(0.0f))
-                                                   : static_cast<Operand*>(getImmeI32Operand(0));
-            emit(createStoreInst(type, zero, ptr));
-            return;
-        }
-
-        auto* single = dynamic_cast<FE::AST::Initializer*>(init);
-        if (!single)
-        {
-            // 标量声明中出现花括号初始化列表时，取第一个标量
-            auto* list = dynamic_cast<FE::AST::InitializerList*>(init);
-            if (list && list->init_list && !list->init_list->empty())
-                single = dynamic_cast<FE::AST::Initializer*>(list->init_list->front());
-        }
-        if (!single || !single->init_val)
-        {
-            Operand* zero = (type == DataType::F32) ? static_cast<Operand*>(getImmeF32Operand(0.0f))
-                                                   : static_cast<Operand*>(getImmeI32Operand(0));
-            emit(createStoreInst(type, zero, ptr));
-            return;
-        }
-
-        size_t   reg  = emitExpr(*single->init_val, m);
-        DataType from = lastType == DataType::UNK ? typeOf(*single->init_val) : lastType;
-        reg           = convertValue(from, type, reg);
-
-        lastReg  = reg;
-        lastType = type;
-        emit(createStoreInst(type, reg, ptr));
-    }
-
-    void ASTCodeGen::zeroLocalArray(size_t ptrReg, const std::vector<int>& dims)
-    {
-        size_t total = 1;
-        for (int dim : dims) total *= static_cast<size_t>(dim);
-
-        // SysY 的 int/float 均为 4 字节
-        int bytes = static_cast<int>(total * sizeof(int));
-
-        CallInst::argList args;
-        args.push_back({DataType::PTR, getRegOperand(ptrReg)});
-        args.push_back({DataType::I8, getImmeI32Operand(0)});
-        args.push_back({DataType::I32, getImmeI32Operand(bytes)});
-        args.push_back({DataType::I1, getImmeI32Operand(0)});
-        emit(createCallInst(DataType::VOID, "llvm.memset.p0.i32", args));
-    }
-
-    void ASTCodeGen::initializeLocalArray(
-        size_t ptrReg, const FE::AST::VarAttr& attr, FE::AST::InitDecl* init, DataType type, Module* m)
-    {
-        const std::vector<int>& dims = attr.arrayDims;
-        if (dims.empty() || !init) return;
-
-        size_t total = 1;
-        for (int dim : dims) total *= static_cast<size_t>(dim);
-
-        // 局部数组的初值可以是任意运行期表达式，所以不能像全局数组那样做常量折叠；
-        // 这里先收集每个标量槽位对应的表达式，再逐项 emit store。
-        std::vector<FE::AST::ExprNode*> exprs(total, nullptr);
-        flattenLocalInitializer(init, dims, 0, 0, exprs);
-
-        for (size_t flat = 0; flat < exprs.size(); ++flat)
-        {
-            if (!exprs[flat]) continue;
-
-            size_t   reg  = emitExpr(*exprs[flat], m);
-            DataType from = lastType == DataType::UNK ? typeOf(*exprs[flat]) : lastType;
-            reg           = convertValue(from, type, reg);
-
-            std::vector<int> indices(dims.size(), 0);
-            size_t           remain = flat;
-            for (size_t d = dims.size(); d-- > 0;)
-            {
-                indices[d] = static_cast<int>(remain % static_cast<size_t>(dims[d]));
-                remain /= static_cast<size_t>(dims[d]);
-            }
-
-            std::vector<Operand*> gepIndices;
-            gepIndices.push_back(getImmeI32Operand(0));
-            for (int index : indices) gepIndices.push_back(getImmeI32Operand(index));
-
-            size_t gepReg = getNewRegId();
-            emit(new GEPInst(type, DataType::I32, getRegOperand(ptrReg), getRegOperand(gepReg), dims, gepIndices));
-            emit(createStoreInst(type, reg, getRegOperand(gepReg)));
-        }
-    }
-
-    void ASTCodeGen::flattenLocalInitializer(FE::AST::InitDecl* init, const std::vector<int>& dims, size_t depth,
-        size_t base, std::vector<FE::AST::ExprNode*>& exprs)
-    {
-        if (!init || depth >= dims.size() || base >= exprs.size()) return;
-
-        std::function<FE::AST::ExprNode*(FE::AST::InitDecl*)> firstExpr;
-        firstExpr = [&](FE::AST::InitDecl* decl) -> FE::AST::ExprNode* {
-            if (!decl) return nullptr;
-            if (auto* single = dynamic_cast<FE::AST::Initializer*>(decl)) return single->init_val;
-            if (auto* list = dynamic_cast<FE::AST::InitializerList*>(decl))
-            {
-                if (!list->init_list) return nullptr;
-                for (auto* child : *list->init_list)
-                {
-                    FE::AST::ExprNode* found = firstExpr(child);
-                    if (found) return found;
-                }
-            }
-            return nullptr;
-        };
-
-        auto assign = [&](FE::AST::InitDecl* decl, size_t pos) {
-            if (pos >= exprs.size()) return;
-            FE::AST::ExprNode* expr = firstExpr(decl);
-            if (expr) exprs[pos] = expr;
-        };
-
-        size_t elementSize = 1;
-        for (size_t i = depth + 1; i < dims.size(); ++i) elementSize *= static_cast<size_t>(dims[i]);
-
-        size_t aggregateSize = static_cast<size_t>(dims[depth]) * elementSize;
-        size_t end           = base + aggregateSize;
-        if (end > exprs.size()) end = exprs.size();
-
-        if (auto* list = dynamic_cast<FE::AST::InitializerList*>(init))
-        {
-            size_t cursor = base;
-            if (!list->init_list) return;
-
-            for (auto* child : *list->init_list)
-            {
-                if (!child || cursor >= end) break;
-
-                if (elementSize > 1 && dynamic_cast<FE::AST::InitializerList*>(child))
-                {
-                    size_t element = (cursor - base) / elementSize;
-                    if (element >= static_cast<size_t>(dims[depth])) break;
-
-                    size_t childBase = base + element * elementSize;
-                    flattenLocalInitializer(child, dims, depth + 1, childBase, exprs);
-                    cursor = childBase + elementSize;
-                }
-                else
-                {
-                    assign(child, cursor);
-                    cursor++;
-                }
-            }
-        }
-        else
-        {
-            assign(init, base);
-        }
-    }
-
-    void ASTCodeGen::flattenInitializer(FE::AST::InitDecl* init, const std::vector<int>& dims, size_t depth,
-        size_t base, std::vector<FE::AST::VarValue>& values, DataType type)
-    {
-        if (!init || depth >= dims.size() || base >= values.size()) return;
-
-        auto assignScalar = [&](FE::AST::InitDecl* decl, size_t pos) {
-            if (!decl || pos >= values.size()) return;
-
-            std::function<bool(FE::AST::InitDecl*, FE::AST::VarValue&)> findFirst =
-                [&](FE::AST::InitDecl* node, FE::AST::VarValue& value) -> bool {
-                if (!node) return false;
-                if (auto* single = dynamic_cast<FE::AST::Initializer*>(node))
-                    return single->init_val && evalConst(*single->init_val, value);
-                if (auto* list = dynamic_cast<FE::AST::InitializerList*>(node))
-                {
-                    if (!list->init_list) return false;
-                    for (auto* child : *list->init_list)
-                    {
-                        if (findFirst(child, value)) return true;
-                    }
-                }
-                return false;
+                auto result = getNewRegId();
+                insert(createGEP_I32Inst(type, address, dims, indices, result));
+                return getRegOperand(result);
             };
 
-            FE::AST::VarValue value;
-            if (!findFirst(decl, value)) return;
-            if (type == DataType::F32) values[pos] = FE::AST::VarValue(value.getFloat());
-            else values[pos] = FE::AST::VarValue(value.getInt());
-        };
-
-        size_t elementSize = 1;
-        for (size_t i = depth + 1; i < dims.size(); ++i) elementSize *= static_cast<size_t>(dims[i]);
-
-        size_t aggregateSize = static_cast<size_t>(dims[depth]) * elementSize;
-        size_t end           = base + aggregateSize;
-        if (end > values.size()) end = values.size();
-
-        if (auto* list = dynamic_cast<FE::AST::InitializerList*>(init))
-        {
-            size_t cursor = base;
-            if (!list->init_list) return;
-
-            for (auto* child : *list->init_list)
+            // 数组/张量先整体清零，保证初始化列表没写到的位置是 0
+            if (!dims.empty())
             {
-                if (!child || cursor >= end) break;
-
-                if (elementSize > 1 && dynamic_cast<FE::AST::InitializerList*>(child))
-                {
-                    size_t element = (cursor - base) / elementSize;
-                    if (element >= static_cast<size_t>(dims[depth])) break;
-
-                    size_t childBase = base + element * elementSize;
-                    flattenInitializer(child, dims, depth + 1, childBase, values, type);
-                    cursor = childBase + elementSize;
-                }
-                else
-                {
-                    // 标量（或多余的花括号）按顺序填入当前聚合体的下一个标量槽位
-                    assignScalar(child, cursor);
-                    cursor++;
-                }
+                CallInst::argList args{{DataType::PTR, address},
+                    {DataType::I8, getImmeI32Operand(0)},
+                    {DataType::I32, getImmeI32Operand(stride.front() * 4)},  // 元素数 * 4 字节
+                    {DataType::I1, getImmeI32Operand(0)}};
+                insert(createCallInst(DataType::VOID, "llvm.memset.p0.i32", args));
             }
-        }
-        else
-        {
-            // 聚合体只有一个标量初始化器时，只初始化第一个元素
-            assignScalar(init, base);
+
+            // 张量允许用同形状的张量表达式初始化：
+            //   tensor int c[4] = a + b * 2;
+            // 先算出右侧临时张量，再整体拷贝到 c 的栈空间
+            if (attr.isTensor && dynamic_cast<FE::AST::Initializer*>(declarator->init))
+            {
+                auto* single = static_cast<FE::AST::Initializer*>(declarator->init);
+                apply(*this, *single->init_val, m);
+                auto it = tensorVals.find(single->init_val);
+                ASSERT(it != tensorVals.end() && "tensor initializer has no storage");
+                emitTensorCopy(address, false, it->second, false, type, dims);
+                continue;
+            }
+
+            // 初始化列表的递归生成：
+            // depth 表示当前在第几维，start 表示当前填到展平数组的哪个位置
+            std::function<void(FE::AST::InitDecl*, size_t, size_t)> emitInit;
+            emitInit = [&](FE::AST::InitDecl* init, size_t depth, size_t start) {
+                // 标量叶子：算值、转类型、store 到对应元素地址
+                if (auto* scalar = dynamic_cast<FE::AST::Initializer*>(init))
+                {
+                    apply(*this, *scalar->init_val, m);
+                    auto value = castReg(convert(scalar->init_val->attr.val.value.type), type, getMaxReg());
+                    insert(createStoreInst(type, value, element(start)));
+                    return;
+                }
+                // 列表：逐个 child 处理，cursor 记录下一个标量位置
+                auto* list = static_cast<FE::AST::InitializerList*>(init);
+                size_t cursor = start;
+                if (list->init_list)
+                    for (auto* child : *list->init_list)
+                    {
+                        // 子列表且未到最内层：先对齐到子数组边界，再递归
+                        if (dynamic_cast<FE::AST::InitializerList*>(child) && depth < dims.size())
+                        {
+                            auto width = stride[depth + 1];  // 一个子数组占多少元素
+                            // 向上取整到 width 的倍数：{{1,2},{3}} 的 {3} 从下标 3 开始
+                            cursor = start + ((cursor - start + width - 1) / width) * width;
+                            emitInit(child, depth + 1, cursor);
+                            cursor += width;  // 跳过整个子数组
+                        }
+                        else emitInit(child, depth, cursor++);  // 标量顺序填
+                    }
+            };
+            emitInit(declarator->init, 0, 0);
+
+            // 特例：标量写成空初始化列表 int x = {}; 当 0 处理
+            if (dims.empty())
+                if (auto* list = dynamic_cast<FE::AST::InitializerList*>(declarator->init);
+                    list && (!list->init_list || list->init_list->empty()))
+                {
+                    Operand* zero = type == DataType::F32 ? static_cast<Operand*>(getImmeF32Operand(0))
+                                                           : static_cast<Operand*>(getImmeI32Operand(0));
+                    insert(createStoreInst(type, zero, address));
+                }
         }
     }
 }  // namespace ME

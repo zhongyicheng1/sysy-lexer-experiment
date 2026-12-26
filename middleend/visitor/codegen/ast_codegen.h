@@ -10,8 +10,7 @@
 #include <middleend/module/ir_module.h>
 #include <debug.h>
 #include <list>
-#include <utility>
-#include <vector>
+#include <functional>
 
 /*
  * Lab 3-2: 中间代码生成 (IR Generation)
@@ -51,6 +50,10 @@ namespace ME
         const std::map<FE::Sym::Entry*, FE::AST::FuncDeclStmt*>& funcDecls;
         Function*                                                curFunc;
         Block*                                                   curBlock;
+        std::vector<std::pair<size_t, size_t>> loopTargets;
+        bool terminated() const;
+        size_t castReg(DataType from, DataType to, size_t reg);
+        size_t logical(FE::AST::ExprNode& lhs, FE::AST::ExprNode& rhs, bool isAnd, Module* m);
         class RegTab
         {
           public:
@@ -102,24 +105,9 @@ namespace ME
         std::map<size_t, FE::AST::VarAttr>        reg2attr;
         std::map<size_t, bool>                    paramPtrTab;  // if the i-th param is a pointer or not
         std::map<FE::AST::LeftValExpr*, Operand*> lval2ptr;
-
-        // 表达式访问完成后的结果寄存器与类型。AST 的 visit 接口返回 void，
-        // 因此这里显式记录最近一次表达式求值的结果，供父表达式使用。
-        size_t   lastReg;
-        DataType lastType;
-
-        // 函数入口块：所有 alloca 都插入到这里，避免循环体内的 alloca 在每次迭代时增长栈。
-        Block* entryBlock;
-
-        int scopeLevel;
-        std::vector<std::map<FE::Sym::Entry*, FE::AST::VarAttr>>     varScopes;
-        std::vector<std::map<FE::Sym::Entry*, FE::AST::VarValue>>    constScopes;
-        std::vector<std::pair<size_t, size_t>>                       loopStack;  // (break, continue)
-
-        // 语义检查器的属性在 AST 上不可用时，由 codegen 自己收集的全局信息
-        std::map<FE::Sym::Entry*, FE::AST::VarAttr>        globalAttrs;
-        std::map<FE::Sym::Entry*, FE::AST::FuncDeclStmt*>  ownFuncDecls;
-        std::map<FE::Sym::Entry*, FE::AST::VarValue>       globalConsts;
+        // 张量表达式的值：元素首地址（张量没有单寄存器表示）
+        std::map<FE::AST::ExprNode*, Operand*>    tensorVals;
+        std::map<size_t, bool>                    tensorParamTab;
 
       public:
         ASTCodeGen(const std::map<FE::Sym::Entry*, FE::AST::VarAttr>& glbSymbols,
@@ -131,17 +119,7 @@ namespace ME
               name2reg(),
               reg2attr(),
               paramPtrTab(),
-              lval2ptr(),
-              lastReg(0),
-              lastType(DataType::UNK),
-              entryBlock(nullptr),
-              scopeLevel(0),
-              varScopes(),
-              constScopes(),
-              loopStack(),
-              globalAttrs(),
-              ownFuncDecls(),
-              globalConsts()
+              lval2ptr()
         {}
 
       private:
@@ -179,6 +157,18 @@ namespace ME
         void handleLogicalAnd(FE::AST::BinaryExpr& node, FE::AST::ExprNode& lhs, FE::AST::ExprNode& rhs, Module* m);
         void handleLogicalOr(FE::AST::BinaryExpr& node, FE::AST::ExprNode& lhs, FE::AST::ExprNode& rhs, Module* m);
 
+        // ---- 张量相关 ----
+        bool isTensorNode(FE::AST::ExprNode& node);
+        void emitCountedLoop(size_t count, const std::function<void(size_t)>& body);
+        Operand* tensorElemPtr(Operand* base, DataType elem, size_t total, size_t idxReg, bool parameter);
+        Operand* newTensorTemp(const std::vector<int>& shape, DataType elem);
+        void emitTensorCopy(Operand* dst, bool dstParam, Operand* src, bool srcParam, DataType elem,
+            const std::vector<int>& shape);
+        void handleTensorBinary(FE::AST::BinaryExpr& node, FE::AST::ExprNode& lhs, FE::AST::ExprNode& rhs, Module* m);
+        void handleTensorMatmul(FE::AST::BinaryExpr& node, FE::AST::ExprNode& lhs, FE::AST::ExprNode& rhs, Module* m);
+        void handleTensorUnary(FE::AST::UnaryExpr& node, FE::AST::ExprNode& operand, Module* m);
+        void handleTensorAssign(FE::AST::LeftValExpr& lhs, FE::AST::ExprNode& rhs, Module* m);
+
       private:
         void libFuncRegister(Module* m);
         void handleGlobalVarDecl(FE::AST::VarDeclStmt* decls, Module* m);
@@ -190,64 +180,11 @@ namespace ME
         void   enterBlock(size_t label) { curBlock = curFunc->getBlock(label); }
         void   exitBlock() { curBlock = nullptr; }
         Block* createBlock() { return curFunc->createBlock(); }
-        Block* createBlock(const std::string& comment)
-        {
-            Block* block = curFunc->createBlock();
-            block->setComment(comment);
-            return block;
-        }
         Block* getBlock(size_t label) { return curFunc->getBlock(label); }
         size_t getMaxReg() { return curFunc->getMaxReg(); }
         size_t getMaxLabel() { return curFunc->getMaxLabel(); }
         size_t getNewRegId() { return curFunc->getNewRegId(); }
-        void   insert(Instruction* inst) { emit(inst); }
-
-        void   emit(Instruction* inst);
-        void   emitAlloca(Instruction* inst);
-        bool   blockTerminated(Block* block);
-        void   terminateFunction();
-
-        void enterScope();
-        void exitScope();
-        void addLocalVar(FE::Sym::Entry* entry, const FE::AST::VarAttr& attr, size_t ptrReg);
-        void pushLoop(size_t breakLabel, size_t continueLabel);
-        void popLoop();
-
-        FE::AST::VarAttr*      lookupVar(FE::Sym::Entry* entry);
-        FE::AST::FuncDeclStmt* lookupFunc(FE::Sym::Entry* entry);
-        bool                   isGlobalVar(FE::Sym::Entry* entry);
-        DataType               elementType(const FE::AST::VarAttr& attr);
-        DataType               paramType(FE::AST::ParamDeclarator* param);
-        bool                   getCallSignature(
-            FE::Sym::Entry* entry, DataType& retType, std::vector<DataType>& paramTypes);
-
-        DataType typeOf(FE::AST::ExprNode& node);
-        DataType typeOfLValue(FE::AST::LeftValExpr& node);
-
-        bool             evalConst(FE::AST::ExprNode& node, FE::AST::VarValue& value);
-        bool             evalConstInt(FE::AST::ExprNode& node, int& value);
-        bool             evalScalarInitializer(
-                        FE::AST::InitDecl* init, DataType type, FE::AST::VarValue& value);
-        std::vector<int> evalDims(std::vector<FE::AST::ExprNode*>* dims);
-
-        size_t emitExpr(FE::AST::ExprNode& node, Module* m);
-        size_t emitBool(FE::AST::ExprNode& node, Module* m);
-        size_t emitPointer(FE::AST::ExprNode& node, Module* m);
-        size_t convertValue(DataType from, DataType to, size_t reg);
-        size_t operandReg(Operand* op);
-
-        Operand* lvaluePtr(FE::AST::LeftValExpr& node, Module* m);
-        void     collectTopLevel(FE::AST::Root& node);
-        void     handleLocalVarDecl(FE::AST::VarDeclaration& node, Module* m);
-        void     initializeLocalScalar(
-                size_t ptrReg, DataType type, FE::AST::InitDecl* init, Module* m);
-        void initializeLocalArray(
-            size_t ptrReg, const FE::AST::VarAttr& attr, FE::AST::InitDecl* init, DataType type, Module* m);
-        void zeroLocalArray(size_t ptrReg, const std::vector<int>& dims);
-        void flattenInitializer(FE::AST::InitDecl* init, const std::vector<int>& dims, size_t depth, size_t base,
-            std::vector<FE::AST::VarValue>& values, DataType type);
-        void flattenLocalInitializer(FE::AST::InitDecl* init, const std::vector<int>& dims, size_t depth, size_t base,
-            std::vector<FE::AST::ExprNode*>& exprs);
+        void   insert(Instruction* inst) { curBlock->insertBack(inst); }
 
       private:
         DataType convert(FE::AST::Type* at);

@@ -3,6 +3,8 @@
 
 namespace FE::AST
 {
+    // 条件表达式：先检查表达式本身，再要求它是“非 void 标量”。
+    // if / while / for 的条件都走这里；张量、指针、void 都会被拒绝。
     bool ASTChecker::checkCondition(ExprNode& expr)
     {
         if (!apply(*this, expr)) return false;
@@ -16,6 +18,8 @@ namespace FE::AST
         return true;
     }
 
+    // 只做“类型比较”：actual 能不能作为 expected 的返回值。
+    // 不负责遍历表达式、不关心当前函数，那些由 ReturnStmt 做。
     bool ASTChecker::checkReturnType(Type* actual, Type* expected, const Node& node)
     {
         if (!expected)
@@ -32,6 +36,21 @@ namespace FE::AST
         {
             reportError(node, "return value has void type");
             return false;
+        }
+
+        if (isTensorType(expected))
+        {
+            if (!isTensorType(actual))
+            {
+                reportError(node, "return value is not a tensor");
+                return false;
+            }
+            if (tensorElementType(actual)->getBaseType() != tensorElementType(expected)->getBaseType())
+            {
+                reportError(node, "tensor element type does not match the function return type");
+                return false;
+            }
+            return true;
         }
 
         if (isPointerType(expected))
@@ -70,6 +89,7 @@ namespace FE::AST
         return apply(*this, *node.expr);
     }
 
+    // 函数定义：确认登记、保存上下文、开作用域、查形参和函数体、检查是否有 return。
     bool ASTChecker::visit(FuncDeclStmt& node)
     {
         if (!node.entry)
@@ -168,6 +188,7 @@ namespace FE::AST
         return apply(*this, *node.decl);
     }
 
+    // 语句块：进入新作用域，逐条检查，退出作用域。
     bool ASTChecker::visit(BlockStmt& node)
     {
         symTable.enterScope();
@@ -186,6 +207,7 @@ namespace FE::AST
         return ok;
     }
 
+    // return：必须在函数内；有值/无值分别检查；顺便记录张量返回形状。
     bool ASTChecker::visit(ReturnStmt& node)
     {
         if (!inFunction)
@@ -211,6 +233,21 @@ namespace FE::AST
 
             Type* actual = node.retExpr->attr.val.value.type;
             if (!checkReturnType(actual, expected, node)) ok = false;
+
+            // 记录函数返回张量的形状，供调用点做形状检查与独立缓冲区拷贝
+            if (isTensorType(actual) && curFunc)
+            {
+                const auto& dims = node.retExpr->tensorDims;
+                if (!dims.empty())
+                {
+                    if (curFunc->retDims.empty()) curFunc->retDims = dims;
+                    else if (curFunc->retDims != dims)
+                    {
+                        reportError(node, "inconsistent tensor shapes in return statements");
+                        ok = false;
+                    }
+                }
+            }
             return ok;
         }
 
@@ -223,6 +260,7 @@ namespace FE::AST
         return true;
     }
 
+    // while：检查条件，循环体内 loopDepth+1，使 break/continue 合法。
     bool ASTChecker::visit(WhileStmt& node)
     {
         bool ok = true;
@@ -244,6 +282,7 @@ namespace FE::AST
         return ok;
     }
 
+    // if：条件 + then/else；不改变 loopDepth，分支里的 break 由外层循环决定。
     bool ASTChecker::visit(IfStmt& node)
     {
         bool ok = true;
@@ -264,6 +303,7 @@ namespace FE::AST
         return ok;
     }
 
+    // break：只允许出现在循环里
     bool ASTChecker::visit(BreakStmt& node)
     {
         if (loopDepth == 0)
@@ -274,6 +314,7 @@ namespace FE::AST
         return true;
     }
 
+    // continue：只允许出现在循环里
     bool ASTChecker::visit(ContinueStmt& node)
     {
         if (loopDepth == 0)
@@ -284,6 +325,7 @@ namespace FE::AST
         return true;
     }
 
+    // for：自己开作用域（init 变量不泄漏），检查 init/cond/body/step。
     bool ASTChecker::visit(ForStmt& node)
     {
         symTable.enterScope();

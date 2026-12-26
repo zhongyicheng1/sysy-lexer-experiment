@@ -68,10 +68,10 @@
 
 %token <std::string> IDENT 
 
-%token INT FLOAT VOID
+%token INT FLOAT VOID TENSOR
 %token IF ELSE FOR WHILE CONTINUE BREAK SWITCH CASE GOTO DO RETURN CONST
 %token SEMICOLON COMMA LPAREN RPAREN LBRACKET RBRACKET LBRACE RBRACE
-%token NOT BITOR BITAND DOT PLUS MINUS STAR SLASH MOD
+%token NOT BITOR BITAND DOT PLUS MINUS STAR SLASH MOD AT
 %token GT GE LT LE EQ ASSIGN NEQ AND OR
 %token END
 
@@ -194,7 +194,7 @@ STMT:
     | BLOCK_STMT {
         $$ = $1;
     }
-    //TODO(Lab2)：考虑更多语句类型
+
     ;
 
 CONTINUE_STMT:
@@ -270,7 +270,6 @@ IF_STMT:
     }
     ;
 
-//TODO(Lab2)：按照你补充的语句类型，实现这些语句的处理
 
 WHILE_STMT:
     WHILE LPAREN EXPR RPAREN STMT {
@@ -314,20 +313,16 @@ PARAM_DECLARATOR:
         $$ = new ParamDeclarator($1, entry, dim, @1.begin.line, @1.begin.column);
     }
     | TYPE IDENT LBRACKET RBRACKET ARRAY_DIMENSION_EXPR_LIST {
-        std::vector<ExprNode*>* dim = new std::vector<ExprNode*>();
-        dim->emplace_back(new LiteralExpr(-1, @3.begin.line, @3.begin.column));
-        for (auto* expr : *$5) dim->push_back(expr);
-        delete $5;
+        std::vector<ExprNode*>* dim = $5;
+        dim->insert(dim->begin(), new LiteralExpr(-1, @3.begin.line, @3.begin.column));
         Entry* entry = Entry::getEntry($2);
         $$ = new ParamDeclarator($1, entry, dim, @1.begin.line, @1.begin.column);
     }
-    | TYPE IDENT LBRACKET INT_CONST RBRACKET {
-        std::vector<ExprNode*>* dim = new std::vector<ExprNode*>();
-        dim->emplace_back(new LiteralExpr($4, @4.begin.line, @4.begin.column));
+    | TYPE IDENT ARRAY_DIMENSION_EXPR_LIST {
         Entry* entry = Entry::getEntry($2);
-        $$ = new ParamDeclarator($1, entry, dim, @1.begin.line, @1.begin.column);
+        $$ = new ParamDeclarator($1, entry, $3, @1.begin.line, @1.begin.column);
     }
-    //TODO(Lab2)：考虑函数形参更多情况
+
     ;
 
 PARAM_DECLARATOR_LIST:
@@ -342,7 +337,6 @@ PARAM_DECLARATOR_LIST:
         $$ = $1;
         $$->push_back($3);
     }
-    //TODO(Lab2)：考虑函数形参列表的构成情况
     ;
 
 VAR_DECLARATOR:
@@ -519,6 +513,9 @@ MULDIV_EXPR:
     | MULDIV_EXPR MOD UNARY_EXPR {
         $$ = new BinaryExpr(Operator::MOD, $1, $3, @2.begin.line, @2.begin.column);
     }
+    | MULDIV_EXPR AT UNARY_EXPR {
+        $$ = new BinaryExpr(Operator::MATMUL, $1, $3, @2.begin.line, @2.begin.column);
+    }
     ;
 
 UNARY_EXPR:
@@ -616,6 +613,12 @@ TYPE:
     }
     | VOID {
         $$ = voidType;
+    }
+    | TENSOR INT {
+        $$ = TypeFactory::getTensorType(intType);
+    }
+    | TENSOR FLOAT {
+        $$ = TypeFactory::getTensorType(floatType);
     }
     ;
 

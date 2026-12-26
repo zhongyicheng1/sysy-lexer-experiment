@@ -7,6 +7,8 @@ namespace ME
 {
     namespace
     {
+        // 目的：按 replacements 表替换一条指令中所有 SSA 值操作数。
+        // 只替换值字段，不替换分支目标和 phi 标签。
         void replaceInstructionUses(
             Instruction* instruction, const std::unordered_map<Operand*, Operand*>& replacements)
         {
@@ -79,6 +81,8 @@ namespace ME
         }
     }  // namespace
 
+    // 目的：批量替换函数内所有操作数。mem2reg 在 renameBlock 中会把大量
+    // “load 结果 -> 当前 SSA 值”的映射收集起来，最后用这个函数一次性替换。
     void replaceAllUsesInFunction(
         Function& function, const std::unordered_map<Operand*, Operand*>& replacements)
     {
@@ -96,6 +100,8 @@ namespace ME
         }
     }
 
+    // 目的：单值替换的便捷重载，先构造只含一组映射的 unordered_map，
+    // 再复用批量版本。
     void replaceAllUsesInFunction(Function& function, Operand* oldValue, Operand* newValue)
     {
         if (!oldValue || oldValue == newValue) return;
